@@ -1,0 +1,157 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+    <resheader name="resmimetype">
+        <value>text/microsoft-resx</value>
+    </resheader>
+    <resheader name="version">
+        <value>2.0</value>
+    </resheader>
+    <resheader name="reader">
+        <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral,
+            PublicKeyToken=b77a5c561934e089
+        </value>
+    </resheader>
+    <resheader name="writer">
+        <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral,
+            PublicKeyToken=b77a5c561934e089
+        </value>
+    </resheader>
+    <data name="render_video" xml:space="preserve">
+    <value>渲染視訊</value>
+  </data>
+    <data name="settings_header" xml:space="preserve">
+    <value>重播渲染設定</value>
+  </data>
+    <data name="score_info_details" xml:space="preserve">
+    <value>玩家: {0}   |   評級: {1}   |   準確率: {2}   |   模組: {3}</value>
+  </data>
+    <data name="target_framerate" xml:space="preserve">
+    <value>目標幀率 (FPS)</value>
+  </data>
+    <data name="video_encoder" xml:space="preserve">
+    <value>視訊編碼器</value>
+  </data>
+    <data name="video_quality" xml:space="preserve">
+    <value>視訊畫質 (CRF: 18 高, 23 標準)</value>
+  </data>
+    <data name="fast_mode" xml:space="preserve">
+    <value>快速模式 (複用譜面音軌，不錄製打擊音)</value>
+  </data>
+    <data name="fast_mode_fallback_warning" xml:space="preserve">
+    <value>未能擷取譜面音軌，已切換回完整音訊錄製模式。</value>
+  </data>
+    <data name="dynamic_rate_fast_mode_warning" xml:space="preserve">
+    <value>偵測到動態變速模組 (Wind Up / Wind Down / Adaptive Speed)，快速模式無法使用固定倍速合流，已自動切換為完整音訊錄製模式。</value>
+  </data>
+    <data name="video_only" xml:space="preserve">
+    <value>僅輸出視訊 (無音訊)</value>
+  </data>
+    <data name="audio_bitrate" xml:space="preserve">
+    <value>音訊位元速率 (kbps)</value>
+  </data>
+    <data name="output_directory" xml:space="preserve">
+    <value>輸出目錄</value>
+  </data>
+    <data name="select_directory" xml:space="preserve">
+    <value>選擇目錄</value>
+  </data>
+    <data name="select_directory_placeholder" xml:space="preserve">
+    <value>點擊選擇目錄...</value>
+  </data>
+    <data name="ffmpeg_path" xml:space="preserve">
+    <value>FFmpeg 執行檔路徑 (留空自動偵測)</value>
+  </data>
+    <data name="show_hud" xml:space="preserve">
+    <value>顯示遊戲內介面 (HUD)</value>
+  </data>
+    <data name="record_results_screen" xml:space="preserve">
+    <value>錄製結算畫面</value>
+  </data>
+    <data name="results_screen_duration" xml:space="preserve">
+    <value>結算畫面時長 (秒)</value>
+  </data>
+    <data name="skip_intro" xml:space="preserve">
+    <value>自動跳過可跳過的開頭</value>
+  </data>
+    <data name="debug" xml:space="preserve">
+    <value>除錯</value>
+  </data>
+    <data name="continue_button" xml:space="preserve">
+    <value>繼續</value>
+  </data>
+    <data name="render_completed_saved_to" xml:space="preserve">
+    <value>重播渲染完成！已儲存至 {0}</value>
+  </data>
+    <data name="render_finished_no_file" xml:space="preserve">
+    <value>重播渲染已完成，但未產生輸出檔案。</value>
+  </data>
+    <data name="video_merge_error" xml:space="preserve">
+    <value>視訊合併錯誤: {0}</value>
+  </data>
+    <data name="video_encoding_error" xml:space="preserve">
+    <value>視訊編碼錯誤: {0}</value>
+  </data>
+    <data name="ffmpeg_not_found" xml:space="preserve">
+    <value>找不到 FFmpeg 執行檔。請安裝 FFmpeg 或在設定中指定路徑。</value>
+  </data>
+    <data name="encoder_auto" xml:space="preserve">
+    <value>自動 (推薦)</value>
+  </data>
+    <data name="encoder_nvenc_h264" xml:space="preserve">
+    <value>NVIDIA NVENC H.264</value>
+  </data>
+    <data name="encoder_nvenc_hevc" xml:space="preserve">
+    <value>NVIDIA NVENC HEVC</value>
+  </data>
+    <data name="encoder_nvenc_av1" xml:space="preserve">
+    <value>NVIDIA NVENC AV1</value>
+  </data>
+    <data name="encoder_amf_h264" xml:space="preserve">
+    <value>AMD AMF H.264</value>
+  </data>
+    <data name="encoder_amf_hevc" xml:space="preserve">
+    <value>AMD AMF HEVC</value>
+  </data>
+    <data name="encoder_amf_av1" xml:space="preserve">
+    <value>AMD AMF AV1</value>
+  </data>
+    <data name="encoder_qsv_h264" xml:space="preserve">
+    <value>Intel QSV H.264</value>
+  </data>
+    <data name="encoder_qsv_hevc" xml:space="preserve">
+    <value>Intel QSV HEVC</value>
+  </data>
+    <data name="encoder_qsv_av1" xml:space="preserve">
+    <value>Intel QSV AV1</value>
+  </data>
+    <data name="unknown_beatmap" xml:space="preserve">
+    <value>未知譜面</value>
+  </data>
+    <data name="hold_to_cancel_render" xml:space="preserve">
+    <value>長按 ESC 3秒退出渲染</value>
+  </data>
+    <data name="render_cancelled" xml:space="preserve">
+    <value>重播渲染已取消。</value>
+  </data>
+    <data name="processing_offline_audio" xml:space="preserve">
+    <value>正在處理離線音訊...</value>
+  </data>
+    <data name="muxing_video_and_audio" xml:space="preserve">
+    <value>正在混音並封裝影片...</value>
+  </data>
+    <data name="section_video" xml:space="preserve">
+    <value>影片</value>
+  </data>
+    <data name="section_audio" xml:space="preserve">
+    <value>音訊</value>
+  </data>
+    <data name="section_display_and_results" xml:space="preserve">
+    <value>畫面與結算</value>
+  </data>
+    <data name="section_output_and_advanced" xml:space="preserve">
+    <value>輸出與進階</value>
+  </data>
+    <data name="start_render" xml:space="preserve">
+    <value>開始渲染</value>
+  </data>
+</root>

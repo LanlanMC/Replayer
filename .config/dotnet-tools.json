@@ -1,0 +1,27 @@
+﻿{
+  "tools": {
+    "jetbrains.resharper.globaltools": {
+      "commands": [
+        "jb"
+      ],
+      "rollForward": false,
+      "version": "2026.2.1"
+    },
+    "codefilesanity": {
+      "commands": [
+        "CodeFileSanity"
+      ],
+      "rollForward": false,
+      "version": "0.0.41"
+    },
+    "dotnet-ilrepack": {
+      "commands": [
+        "ilrepack"
+      ],
+      "rollForward": false,
+      "version": "2.0.48"
+    }
+  },
+  "version": 1,
+  "isRoot": true
+}

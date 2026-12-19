@@ -1,0 +1,30 @@
+#!/bin/sh
+
+staged_files=$(git diff --cached --name-only --diff-filter=ACM | grep '\.cs$')
+
+if [ -z "$staged_files" ]; then
+    exit 0
+fi
+
+echo "Running Code Cleanup (peppy)"
+
+REPO_ROOT=$(git rev-parse --show-toplevel)
+cd "$REPO_ROOT" || exit 1
+
+include_arg=$(echo "$staged_files" | tr '\n' ';' | sed 's/;$//')
+
+dotnet jb cleanupcode "Replayer.slnx" '--profile=Code Cleanup (peppy)' --include="$include_arg" --no-build
+
+STATUS=$?
+if [ $STATUS -ne 0 ]; then
+    echo "==> Code Cleanup failed with exit code $STATUS" >&2
+    exit $STATUS
+fi
+
+echo "$staged_files" | while IFS= read -r file; do
+    if [ -f "$file" ]; then
+        git add "$file"
+    fi
+done
+
+exit 0

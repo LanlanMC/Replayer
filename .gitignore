@@ -1,0 +1,54 @@
+# Build results & artifacts
+**/[Bb]in/
+**/[Oo]bj/
+**/[Pp]ublish/
+**/[Dd]ebug/
+**/[Dd]ebugPublic/
+**/[Rr]elease/
+**/[Rr]eleases/
+artifacts/
+__pycache__/
+
+# Visual Studio / Rider / IDE user-specific settings & caches
+.vs/
+.idea/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.userprefs
+*.DotSettings.user
+_ReSharper*/
+*.[Rr]e[Ss]harper
+*.dotCover
+
+# Test results & coverage
+detect_frame_drops.py
+TestResults/
+third_party/
+[Tt]est[Rr]esult*/
+[Bb]uild[Ll]og.*
+*.VisualState.xml
+TestResult.xml
+
+# NuGet
+*.nupkg
+**/packages/*
+!**/packages/build/
+*.nuget.props
+*.nuget.targets
+
+# MSBuild & Compiler generated files
+*.GeneratedMSBuildEditorConfig.editorconfig
+*.[Cc]ache
+!*.[Cc]ache/
+*.tmp
+*.log
+
+# OS-generated files
+Thumbs.db
+[Dd]esktop.ini
+.DS_Store
+
+# Agent metadata
+.codex/

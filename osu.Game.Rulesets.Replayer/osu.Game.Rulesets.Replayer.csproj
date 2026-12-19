@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup Label="Project">
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyTitle>osu.Game.Rulesets.Replayer</AssemblyTitle>
+    <OutputType>Library</OutputType>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <RootNamespace>osu.Game.Rulesets.Replayer</RootNamespace>
+    <Nullable>enable</Nullable>
+    <LangVersion>13.0</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Resources\**" Exclude="Resources\**\*.resx"/>
+  </ItemGroup>
+  <ItemGroup Label="Package References">
+    <PackageReference Include="Lib.Harmony" Version="2.4.2"/>
+    <PackageReference Include="FFmpeg.AutoGen" Version="7.0.0"/>
+    <PackageReference Include="Vortice.Direct3D11" Version="2.4.2"/>
+    <PackageReference Include="Vortice.DXGI" Version="2.4.2"/>
+    <PackageReference Include="Vortice.MediaFoundation" Version="2.4.2"/>
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\osu\osu.Game\osu.Game.csproj"/>
+  </ItemGroup>
+</Project>

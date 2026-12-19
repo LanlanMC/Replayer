@@ -1,0 +1,5 @@
+<Project>
+  <PropertyGroup>
+    <ReplayerTargetRid Condition="'$(ReplayerTargetRid)' == ''">win-x64</ReplayerTargetRid>
+  </PropertyGroup>
+</Project>
