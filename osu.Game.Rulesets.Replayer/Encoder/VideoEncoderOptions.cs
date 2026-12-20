@@ -39,6 +39,9 @@ namespace osu.Game.Rulesets.Replayer.Encoder
         public bool RecordResultsScreen { get; set; } = false;
         public int ResultsScreenDuration { get; set; } = 5;
         public bool SkipIntro { get; set; } = false;
+        public bool CursorMotionBlur { get; set; } = false;
+        public int CursorMotionBlurDurationMs { get; set; } = 60;
+        public double CursorMotionBlurOpacity { get; set; } = 0.2;
         public string? ResultsAudioPath { get; set; }
         public double GameplayDurationSeconds { get; set; }
         public bool Debug { get; set; } = false;

@@ -385,6 +385,10 @@ namespace osu.Game.Rulesets.Replayer.Rendering
 
                 cursorVideoClock = new OfflineFramedClock(new ManualClock(), 0);
                 CursorTrailPatch.VideoClock = cursorVideoClock;
+                CursorExposurePatch.Configure(
+                    options.CursorMotionBlur,
+                    options.CursorMotionBlurDurationMs,
+                    options.CursorMotionBlurOpacity);
 
                 ReplayerRuntime.Install("osu.Game.Rulesets.Replayer");
                 FrameStabilityHelper.IsOfflineRendering = true;
@@ -1066,6 +1070,7 @@ namespace osu.Game.Rulesets.Replayer.Rendering
             if (pass == RenderPass.Video)
             {
                 FrameStabilityHelper.IsOfflineRendering = false;
+                CursorExposurePatch.Reset();
                 GameHostSwapPatch.ResetAndWait();
 
                 var encoder = Interlocked.Exchange(ref videoEncoder, null);
@@ -1256,6 +1261,7 @@ namespace osu.Game.Rulesets.Replayer.Rendering
             restoreFpsDisplay();
             restoreVisualSettings();
             FrameStabilityHelper.IsOfflineRendering = false;
+            CursorExposurePatch.Reset();
             CursorTrailPatch.VideoClock = null;
             cursorVideoClock = null;
 
@@ -1279,6 +1285,7 @@ namespace osu.Game.Rulesets.Replayer.Rendering
             restoreFpsDisplay();
             restoreVisualSettings();
             FrameStabilityHelper.IsOfflineRendering = false;
+            CursorExposurePatch.Reset();
             CursorTrailPatch.VideoClock = null;
             cursorVideoClock = null;
             abortRender(false);
@@ -1298,6 +1305,7 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                 restoreFpsDisplay();
                 restoreVisualSettings();
                 FrameStabilityHelper.IsOfflineRendering = false;
+                CursorExposurePatch.Reset();
                 CursorTrailPatch.VideoClock = null;
                 cursorVideoClock = null;
                 abortRender(false);

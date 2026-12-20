@@ -49,6 +49,9 @@ namespace osu.Game.Rulesets.Replayer.Configuration
             SetDefault(ReplayerSetting.RecordResultsScreen, false);
             SetDefault(ReplayerSetting.ResultsScreenDuration, 5, 3, 10);
             SetDefault(ReplayerSetting.SkipIntro, false);
+            SetDefault(ReplayerSetting.CursorMotionBlur, false);
+            SetDefault(ReplayerSetting.CursorMotionBlurDurationMs, 60, 8, 250);
+            SetDefault(ReplayerSetting.CursorMotionBlurOpacity, 0.2, 0.0, 1.0, 0.01);
             SetDefault(ReplayerSetting.Debug, false);
         }
     }

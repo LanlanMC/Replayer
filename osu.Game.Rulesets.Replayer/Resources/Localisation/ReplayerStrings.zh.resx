@@ -313,4 +313,13 @@
     <data name="cap_codec_api" xml:space="preserve">
     <value>编码参数接口</value>
   </data>
+    <data name="cursor_motion_blur" xml:space="preserve">
+    <value>光标动态模糊（仅传统皮肤）</value>
+  </data>
+    <data name="cursor_motion_blur_duration" xml:space="preserve">
+    <value>持续时间 (ms)</value>
+  </data>
+    <data name="cursor_motion_blur_opacity" xml:space="preserve">
+    <value>模糊强度</value>
+  </data>
 </root>

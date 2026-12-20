@@ -703,6 +703,9 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                 RecordResultsScreen = ReplayerConfig.Get(ReplayerSetting.RecordResultsScreen, false),
                 ResultsScreenDuration = ReplayerConfig.Get(ReplayerSetting.ResultsScreenDuration, 5),
                 SkipIntro = ReplayerConfig.Get(ReplayerSetting.SkipIntro, false),
+                CursorMotionBlur = ReplayerConfig.Get(ReplayerSetting.CursorMotionBlur, false),
+                CursorMotionBlurDurationMs = ReplayerConfig.Get(ReplayerSetting.CursorMotionBlurDurationMs, 60),
+                CursorMotionBlurOpacity = ReplayerConfig.Get(ReplayerSetting.CursorMotionBlurOpacity, 0.2),
                 Debug = ReplayerConfig.Get(ReplayerSetting.Debug, false)
             };
 
@@ -862,6 +865,9 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                     recordResultsScreen = options.RecordResultsScreen,
                     resultsScreenDuration = options.ResultsScreenDuration,
                     skipIntro = options.SkipIntro,
+                    cursorMotionBlur = options.CursorMotionBlur,
+                    cursorMotionBlurDurationMs = options.CursorMotionBlur ? options.CursorMotionBlurDurationMs : (int?)null,
+                    cursorMotionBlurOpacity = options.CursorMotionBlur ? Math.Round(options.CursorMotionBlurOpacity, 4) : (double?)null,
                     debug = options.Debug
                 }
             };

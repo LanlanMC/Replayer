@@ -26,6 +26,9 @@ namespace osu.Game.Rulesets.Replayer.Configuration
         RecordResultsScreen,
         ResultsScreenDuration,
         SkipIntro,
+        CursorMotionBlur,
+        CursorMotionBlurDurationMs,
+        CursorMotionBlurOpacity,
         Debug
     }
 

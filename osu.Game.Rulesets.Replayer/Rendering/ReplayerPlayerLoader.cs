@@ -48,6 +48,7 @@ namespace osu.Game.Rulesets.Replayer.Rendering
         public override void OnEntering(ScreenTransitionEvent e)
         {
             ReplayerRuntime.Install("osu.Game.Rulesets.Replayer");
+            CursorExposurePatch.Reset();
             FrameStabilityHelper.IsOfflineRendering = session.CurrentPass == RenderPass.Video;
 
             ReplayRenderPipeline.EnsureScoreResolved(session.Score, rulesetStore);
@@ -88,6 +89,13 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                 Footer.Hide();
                 Footer.Alpha = 0;
             }
+        }
+
+        public override bool OnExiting(ScreenExitEvent e)
+        {
+            FrameStabilityHelper.IsOfflineRendering = false;
+            CursorExposurePatch.Reset();
+            return base.OnExiting(e);
         }
 
         protected override void LogoSuspending(OsuLogo logo)

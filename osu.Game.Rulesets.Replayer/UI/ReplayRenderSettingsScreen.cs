@@ -110,6 +110,9 @@ namespace osu.Game.Rulesets.Replayer.UI
         private Bindable<bool>? recordResultsBindable;
         private BindableNumber<int>? resultsDurationBindable;
         private Bindable<bool>? skipIntroBindable;
+        private Bindable<bool>? cursorMotionBlurBindable;
+        private BindableNumber<int>? cursorMotionBlurDurationBindable;
+        private BindableNumber<double>? cursorMotionBlurOpacityBindable;
 
         private FormDropdown<ReplayerRateControlMode>? rateControlDropdown;
         private FormDropdown<ReplayerVideoProfile>? profileDropdown;
@@ -937,6 +940,12 @@ namespace osu.Game.Rulesets.Replayer.UI
             skipIntroBindable = new BindableBool(false);
             config.BindWith(ReplayerSetting.SkipIntro, skipIntroBindable);
 
+            cursorMotionBlurBindable = new BindableBool(false);
+            config.BindWith(ReplayerSetting.CursorMotionBlur, cursorMotionBlurBindable);
+
+            cursorMotionBlurDurationBindable = getIntBindable(config, ReplayerSetting.CursorMotionBlurDurationMs, 60, 8, 250);
+            cursorMotionBlurOpacityBindable = getDoubleBindable(config, ReplayerSetting.CursorMotionBlurOpacity, 0.2, 0.0, 1.0, 0.01);
+
             recordResultsBindable = new BindableBool(false);
             config.BindWith(ReplayerSetting.RecordResultsScreen, recordResultsBindable);
 
@@ -1206,7 +1215,39 @@ namespace osu.Game.Rulesets.Replayer.UI
                         Current = dimBindable,
                         KeyboardStep = 0.05f,
                         DisplayAsPercentage = true
-                    })
+                    }),
+                    new SettingsItemV2(new FormCheckBox
+                    {
+                        Caption = ReplayerStrings.CursorMotionBlur,
+                        Current = cursorMotionBlurBindable
+                    }),
+                    createCollapsibleRow(
+                        new FillFlowContainer
+                        {
+                            RelativeSizeAxes = Axes.X,
+                            AutoSizeAxes = Axes.Y,
+                            Direction = FillDirection.Vertical,
+                            Spacing = new Vector2(0, 6),
+                            Children =
+                            [
+                                new SettingsItemV2(new FormSliderBar<int>
+                                {
+                                    Caption = ReplayerStrings.CursorMotionBlurDuration,
+                                    Current = cursorMotionBlurDurationBindable,
+                                    KeyboardStep = 4,
+                                    TransferValueOnCommit = true
+                                }),
+                                new SettingsItemV2(new FormSliderBar<double>
+                                {
+                                    Caption = ReplayerStrings.CursorMotionBlurOpacity,
+                                    Current = cursorMotionBlurOpacityBindable,
+                                    KeyboardStep = 0.01f,
+                                    DisplayAsPercentage = true
+                                })
+                            ]
+                        },
+                        cursorMotionBlurBindable
+                    )
                 ),
                 createSectionCard(ReplayerStrings.SectionOutputAndAdvanced, FontAwesome.Solid.FolderOpen,
                     new SettingsItemV2(new FormDirectorySelector
@@ -1772,6 +1813,15 @@ namespace osu.Game.Rulesets.Replayer.UI
 
             if (skipIntroBindable != null)
                 options.SkipIntro = skipIntroBindable.Value;
+
+            if (cursorMotionBlurBindable != null)
+                options.CursorMotionBlur = cursorMotionBlurBindable.Value;
+
+            if (cursorMotionBlurDurationBindable != null)
+                options.CursorMotionBlurDurationMs = cursorMotionBlurDurationBindable.Value;
+
+            if (cursorMotionBlurOpacityBindable != null)
+                options.CursorMotionBlurOpacity = cursorMotionBlurOpacityBindable.Value;
 
             options.Metadata = ReplayRenderPipeline.BuildExportMetadata(score, workingBeatmap, options);
 

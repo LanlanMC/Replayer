@@ -317,6 +317,10 @@ namespace osu.Game.Rulesets.Replayer.Localisation
         public static LocalisableString CapabilityTuning => new TranslatableString(getKey(@"cap_tuning"), @"Tuning");
         public static LocalisableString CapabilityCodecApi => new TranslatableString(getKey(@"cap_codec_api"), @"ICodecAPI");
 
+        public static LocalisableString CursorMotionBlur => new TranslatableString(getKey(@"cursor_motion_blur"), @"Cursor Motion Blur (Legacy Skins)");
+        public static LocalisableString CursorMotionBlurDuration => new TranslatableString(getKey(@"cursor_motion_blur_duration"), @"Motion Blur Duration (ms)");
+        public static LocalisableString CursorMotionBlurOpacity => new TranslatableString(getKey(@"cursor_motion_blur_opacity"), @"Motion Blur Intensity");
+
         private static string getKey(string key) => $@"{prefix}:{key}";
     }
 }

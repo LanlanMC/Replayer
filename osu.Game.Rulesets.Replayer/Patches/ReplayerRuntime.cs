@@ -225,6 +225,64 @@ namespace osu.Game.Rulesets.Replayer.Patches
                         patchClass: typeof(CursorTrailPatch)
                     );
 
+                    var osuCursorContainerType = Type.GetType("osu.Game.Rulesets.Osu.UI.Cursor.OsuCursorContainer, osu.Game.Rulesets.Osu")
+                                                 ?? findTypeInLoadedAssemblies("osu.Game.Rulesets.Osu.UI.Cursor.OsuCursorContainer");
+
+                    // Patch OsuCursorContainer + CursorTrail virtual getters for independent offline cursor motion blur
+                    if (CursorExposurePatch.EnsureBindings(
+                            osuCursorContainerType,
+                            cursorTrailType,
+                            fullName => Type.GetType($"{fullName}, osu.Game.Rulesets.Osu") ?? findTypeInLoadedAssemblies(fullName)))
+                    {
+                        installed += patchIsolated(
+                            harmony,
+                            "OsuCursorContainer.Update",
+                            () => osuCursorContainerType?.GetMethod("Update", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, Type.EmptyTypes, null),
+                            postfix: nameof(CursorExposurePatch.CursorContainerUpdatePostfix),
+                            patchClass: typeof(CursorExposurePatch)
+                        );
+
+                        installed += patchIsolated(
+                            harmony,
+                            "CursorTrail.get_FadeDuration",
+                            () => cursorTrailType != null ? AccessTools.PropertyGetter(cursorTrailType, "FadeDuration") : null,
+                            prefix: nameof(CursorExposurePatch.FadeDurationPrefix),
+                            patchClass: typeof(CursorExposurePatch)
+                        );
+
+                        installed += patchIsolated(
+                            harmony,
+                            "CursorTrail.get_FadeExponent",
+                            () => cursorTrailType != null ? AccessTools.PropertyGetter(cursorTrailType, "FadeExponent") : null,
+                            prefix: nameof(CursorExposurePatch.FadeExponentPrefix),
+                            patchClass: typeof(CursorExposurePatch)
+                        );
+
+                        installed += patchIsolated(
+                            harmony,
+                            "CursorTrail.get_InterpolateMovements",
+                            () => cursorTrailType != null ? AccessTools.PropertyGetter(cursorTrailType, "InterpolateMovements") : null,
+                            prefix: nameof(CursorExposurePatch.InterpolateMovementsPrefix),
+                            patchClass: typeof(CursorExposurePatch)
+                        );
+
+                        installed += patchIsolated(
+                            harmony,
+                            "CursorTrail.get_IntervalMultiplier",
+                            () => cursorTrailType != null ? AccessTools.PropertyGetter(cursorTrailType, "IntervalMultiplier") : null,
+                            prefix: nameof(CursorExposurePatch.IntervalMultiplierPrefix),
+                            patchClass: typeof(CursorExposurePatch)
+                        );
+
+                        installed += patchIsolated(
+                            harmony,
+                            "CursorTrail.get_AvoidDrawingNearCursor",
+                            () => cursorTrailType != null ? AccessTools.PropertyGetter(cursorTrailType, "AvoidDrawingNearCursor") : null,
+                            prefix: nameof(CursorExposurePatch.AvoidDrawingNearCursorPrefix),
+                            patchClass: typeof(CursorExposurePatch)
+                        );
+                    }
+
                     // Patch ArgonSongProgressBar.Update (Immediate deterministic progress during offline rendering)
                     installed += patchIsolated(
                         harmony,

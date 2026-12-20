@@ -313,4 +313,13 @@
     <data name="cap_codec_api" xml:space="preserve">
     <value>編碼參數介面</value>
   </data>
+    <data name="cursor_motion_blur" xml:space="preserve">
+    <value>游標動態模糊（僅傳統皮膚）</value>
+  </data>
+    <data name="cursor_motion_blur_duration" xml:space="preserve">
+    <value>持續時間 (ms)</value>
+  </data>
+    <data name="cursor_motion_blur_opacity" xml:space="preserve">
+    <value>模糊強度</value>
+  </data>
 </root>
