@@ -32,7 +32,16 @@ namespace osu.Game.Rulesets.Replayer.Configuration
             SetDefault(ReplayerSetting.OutputDirectory, defaultExportDir);
             SetDefault(ReplayerSetting.Framerate, 60, 15, 240);
             SetDefault(ReplayerSetting.VideoEncoder, ReplayerEncoderType.Auto);
+            SetDefault(ReplayerSetting.VideoSettingsMode, ReplayerVideoSettingsMode.Basic);
+            SetDefault(ReplayerSetting.VideoRateControl, ReplayerRateControlMode.CBR);
             SetDefault(ReplayerSetting.VideoCRF, 18, 0, 51);
+            SetDefault(ReplayerSetting.VideoBitrate, "10M");
+            SetDefault(ReplayerSetting.VideoMaxBitrate, "20M");
+            SetDefault(ReplayerSetting.VideoProfile, ReplayerVideoProfile.Auto);
+            SetDefault(ReplayerSetting.VideoNvencPreset, ReplayerNvencPreset.P4);
+            SetDefault(ReplayerSetting.VideoQualityVsSpeed, 50, 0, 100);
+            SetDefault(ReplayerSetting.VideoTuning, ReplayerVideoTuning.HighQuality);
+            SetDefault(ReplayerSetting.VideoGopSeconds, 2, 1, 10);
             SetDefault(ReplayerSetting.VideoOnly, false);
             SetDefault(ReplayerSetting.AudioBitrate, 320, 64, 320);
             SetDefault(ReplayerSetting.ShowHUD, true);

@@ -1,8 +1,7 @@
 using System;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
 using System.Threading;
 using osu.Framework.Logging;
+using osu.Game.Rulesets.Replayer.Configuration;
 using SharpGen.Runtime;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
@@ -19,13 +18,11 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
         private readonly uint height;
         private readonly int fps;
         private readonly int crf;
+        private readonly VideoEncoderOptions options;
         private readonly Guid targetCodecGuid;
         private readonly Action<ReadOnlySpan<byte>, long, bool> onPacketEncoded;
         private readonly string? preferredVendor;
         public Action<ReadOnlySpan<byte>, long, bool>? OnPacketEncoded { get; set; }
-
-        private static readonly Guid guid_vendor_id = new Guid("3aecb0cc-035b-4bcc-8185-2b8d551ef3af");
-        private static readonly Guid guid_friendly_name = new Guid("314ffbae-5b41-4c95-9c19-4e7d586face3");
 
         private D3D11ColorConverter? colorConverter;
         private IMFDXGIDeviceManager? deviceManager;
@@ -49,7 +46,7 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
             uint width,
             uint height,
             int fps,
-            int crf,
+            VideoEncoderOptions options,
             Guid targetCodecGuid,
             Action<ReadOnlySpan<byte>, long, bool> onPacketEncoded,
             string? preferredVendor = null)
@@ -59,7 +56,8 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
             this.width = width;
             this.height = height;
             this.fps = fps;
-            this.crf = crf;
+            this.options = options;
+            crf = Math.Clamp(options.CRF, 0, 51);
             this.targetCodecGuid = targetCodecGuid;
             this.onPacketEncoded = onPacketEncoded;
             this.preferredVendor = preferredVendor;
@@ -82,128 +80,8 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
                 deviceManager.ResetDevice(device).CheckError();
 
                 // 3. Find matching hardware encoder
-                uint flags = 0x00000004 | 0x00000002 | 0x00000040; // Hardware + Async + SortAndFilter
-                var reg = new RegisterTypeInfo
-                {
-                    GuidMajorType = MediaTypeGuids.Video,
-                    GuidSubtype = targetCodecGuid
-                };
-
-                IntPtr ppp;
-                uint count;
-                MediaFactory.MFTEnumEx(TransformCategoryGuids.VideoEncoder, flags, null, reg, out ppp, out count);
-
-                if (count == 0 || ppp == IntPtr.Zero)
-                {
-                    if (ppp != IntPtr.Zero)
-                    {
-                        Marshal.FreeCoTaskMem(ppp);
-                        ppp = IntPtr.Zero;
-                    }
-
-                    // Fallback to all encoders (sync + async) for this codec
-                    flags = 0x0000003F; // All
-                    MediaFactory.MFTEnumEx(TransformCategoryGuids.VideoEncoder, flags, null, reg, out ppp, out count);
-                }
-
-                if (count == 0 || ppp == IntPtr.Zero)
-                {
-                    if (ppp != IntPtr.Zero)
-                        Marshal.FreeCoTaskMem(ppp);
-                    throw new NotSupportedException($"No compatible MFT encoder found on this system for codec {targetCodecGuid}.");
-                }
-
-                var candidatesList = new List<(IMFActivate Activate, int Score, string Name)>();
-                IMFTransform? matchedTransform = null;
-                string encoderName = "Unknown";
-
-                try
-                {
-                    IntPtr* ptrs = (IntPtr*)ppp;
-                    string targetVendor = preferredVendor?.ToUpperInvariant() ?? getDeviceVendor(device);
-
-                    for (uint i = 0; i < count; i++)
-                    {
-                        if (ptrs[i] == IntPtr.Zero)
-                            continue;
-
-                        var act = new IMFActivate(ptrs[i]);
-                        ptrs[i] = IntPtr.Zero;
-
-                        string vendor = "";
-                        string name = "";
-
-                        try { vendor = act.GetString(guid_vendor_id); }
-                        catch { }
-
-                        try { name = act.GetString(guid_friendly_name); }
-                        catch { }
-
-                        string combined = $"{vendor} {name}".ToUpperInvariant();
-                        int score = 50;
-
-                        if (!string.IsNullOrEmpty(targetVendor))
-                        {
-                            if (targetVendor == "AMD" && (combined.Contains("1002") || combined.Contains("AMD") || combined.Contains("RADEON")))
-                                score = 100;
-                            else if (targetVendor == "NVIDIA" && (combined.Contains("10DE") || combined.Contains("NVIDIA") || combined.Contains("GEFORCE")))
-                                score = 100;
-                            else if (targetVendor == "INTEL" && (combined.Contains("8086") || combined.Contains("INTEL") || combined.Contains("QUICKSYNC") || combined.Contains("ARC")))
-                                score = 100;
-                        }
-
-                        candidatesList.Add((act, score, name));
-                    }
-
-                    candidatesList.Sort((a, b) => b.Score.CompareTo(a.Score));
-
-                    foreach (var item in candidatesList)
-                    {
-                        var act = item.Activate;
-
-                        try
-                        {
-                            act.Set(TransformAttributeKeys.TransformAsyncUnlock, (uint)1);
-                            var trans = act.ActivateObject<IMFTransform>();
-                            trans.Attributes.Set(TransformAttributeKeys.TransformAsyncUnlock, (uint)1);
-
-                            matchedTransform = trans;
-                            encoderName = !string.IsNullOrEmpty(item.Name) ? item.Name : "Hardware MFT";
-                            break;
-                        }
-                        catch
-                        {
-                        }
-                    }
-
-                    if (matchedTransform == null)
-                        throw new NotSupportedException($"Failed to activate any MFT encoder for codec {targetCodecGuid} (Vendor={targetVendor}).");
-                }
-                finally
-                {
-                    foreach (var item in candidatesList)
-                    {
-                        try { item.Activate.Dispose(); }
-                        catch { }
-                    }
-
-                    IntPtr* ptrs = (IntPtr*)ppp;
-
-                    for (uint i = 0; i < count; i++)
-                    {
-                        if (ptrs[i] != IntPtr.Zero)
-                        {
-                            try { Marshal.Release(ptrs[i]); }
-                            catch { }
-
-                            ptrs[i] = IntPtr.Zero;
-                        }
-                    }
-
-                    Marshal.FreeCoTaskMem(ppp);
-                }
-
-                transform = matchedTransform;
+                string targetVendor = preferredVendor?.ToUpperInvariant() ?? getDeviceVendor(device);
+                transform = HardwareEncoderDetector.ActivateBestMftTransform(targetCodecGuid, targetVendor, out string encoderName);
                 Logger.Log($"Replayer MFT: Activated encoder '{encoderName}' for codec {targetCodecGuid}", LoggingTarget.Runtime, LogLevel.Debug);
 
                 if (transform.Attributes.GetUInt32(TransformAttributeKeys.TransformAsync, out uint asyncVal).Success && asyncVal != 0)
@@ -219,15 +97,21 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
                         originalMultithreadProtected = multithread.SetMultithreadProtected(true);
                 }
 
-                // Configure low-latency & 0 B-frames to prevent frame pipeline buffering deadlock
-                try { transform.Attributes.Set(new Guid("9c27891a-ed7a-40e1-88e8-b22727a024ee"), (uint)1); }
-                catch { } // CODECAPI_AVLowLatencyMode
-
-                try { transform.Attributes.Set(new Guid("8d390a0e-4367-4a67-9c90-8d5f35d259c0"), (uint)0); }
-                catch { } // CODECAPI_AVEncMPVDefaultBPictureCount
-
-                try { transform.Attributes.Set(new Guid("0309fe3e-52b0-466d-b77a-62402ab7bb16"), (uint)1); }
-                catch { } // CODECAPI_AVEncCommonRealTime
+                // Resolve effective encoding parameters
+                var rcMode = options.EffectiveRateControlMode;
+                var profile = options.EffectiveProfile;
+                var tuning = options.EffectiveTuning;
+                int qualityVsSpeed = options.EffectiveQualityVsSpeed;
+                uint gopFrames = options.EffectiveGopFrames;
+                bool useTargetBitrate = VideoEncoderOptions.UsesTargetBitrate(rcMode);
+                bool useMaxBitrate = VideoEncoderOptions.UsesMaxBitrate(rcMode);
+                int targetBitrate = useTargetBitrate
+                    ? Math.Clamp(options.BitrateBps, VideoEncoderOptions.MIN_BITRATE_BPS, VideoEncoderOptions.MAX_BITRATE_BPS)
+                    : VideoEncoderOptions.EstimateBitrateFromCrf(width, height, fps, crf);
+                int maxBitrate = useMaxBitrate
+                    ? Math.Max(targetBitrate, Math.Clamp(options.MaxBitrateBps, VideoEncoderOptions.MIN_BITRATE_BPS, VideoEncoderOptions.MAX_BITRATE_BPS))
+                    : targetBitrate;
+                bool lowLatency = tuning is ReplayerVideoTuning.LowLatency or ReplayerVideoTuning.UltraLowLatency;
 
                 // 4. Bind DXGI Device Manager
                 try
@@ -239,30 +123,12 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
                     Logger.Log($"Replayer MFT: SetD3DManager note: {ex.Message}", LoggingTarget.Runtime, LogLevel.Debug);
                 }
 
+                // 4b. Configure ICodecAPI properties (0 B-frames, tuning, rate control, quality/bitrate, quality-vs-speed, GOP)
+                applyCodecApiSettings(rcMode, targetBitrate, maxBitrate, qualityVsSpeed, gopFrames, lowLatency);
+
                 // 5. Configure Output MediaType
-                using (var outputType = MediaFactory.MFCreateMediaType())
-                {
-                    outputType.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Video);
-                    outputType.Set(MediaTypeAttributeKeys.Subtype, targetCodecGuid);
-
-                    // Estimate bitrate from resolution & FPS, adjusted by CRF
-                    int baseBitrate = (int)(width * height * fps * 0.15);
-                    double crfFactor = Math.Pow(0.94, crf - 18);
-                    int targetBitrate = (int)(baseBitrate * crfFactor);
-                    targetBitrate = Math.Clamp(targetBitrate, 1_000_000, 100_000_000);
-
-                    outputType.Set(MediaTypeAttributeKeys.AvgBitrate, targetBitrate);
-                    outputType.Set(MediaTypeAttributeKeys.FrameSize, ((ulong)width << 32) | (uint)height);
-                    outputType.Set(MediaTypeAttributeKeys.FrameRate, ((ulong)fps << 32) | 1);
-                    outputType.Set(MediaTypeAttributeKeys.PixelAspectRatio, ((ulong)1 << 32) | 1);
-                    outputType.Set(MediaTypeAttributeKeys.InterlaceMode, (int)VideoInterlaceMode.Progressive);
-                    outputType.Set(MediaTypeAttributeKeys.VideoNominalRange, (uint)NominalRange.Range16_235);
-                    outputType.Set(MediaTypeAttributeKeys.YuvMatrix, (uint)VideoTransferMatrix.Bt709);
-                    outputType.Set(MediaTypeAttributeKeys.VideoPrimaries, (uint)VideoPrimaries.Bt709);
-                    outputType.Set(MediaTypeAttributeKeys.TransferFunction, (uint)VideoTransferFunction.Func709);
-
-                    transform.SetOutputType(0, outputType, 0);
-                }
+                uint? mfProfile = MftCodecApi.MapProfileToMfValue(targetCodecGuid, profile);
+                setOutputMediaType(targetBitrate, mfProfile);
 
                 // 6. Configure Input MediaType (NV12)
                 using (var inputType = MediaFactory.MFCreateMediaType())
@@ -297,7 +163,11 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
                 transform.ProcessMessage(TMessageType.MessageNotifyBeginStreaming, UIntPtr.Zero);
                 transform.ProcessMessage(TMessageType.MessageNotifyStartOfStream, UIntPtr.Zero);
 
-                Logger.Log($"Replayer MFT: Initialized successfully ({width}x{height} @ {fps}fps, Codec={targetCodecGuid}, Async={isAsyncMft}, ProvidesSamples={mftProvidesOutputSamples})",
+                Logger.Log(
+                    $"Replayer MFT: Initialized successfully ({width}x{height} @ {fps}fps, Codec={targetCodecGuid}, " +
+                    $"Mode={options.VideoSettingsMode}, RC={rcMode}, Bitrate={targetBitrate}, MaxBitrate={maxBitrate}, " +
+                    $"CRF={crf}, Profile={profile}, QvS={qualityVsSpeed}, Tuning={tuning}, GOP={gopFrames}, " +
+                    $"Async={isAsyncMft}, ProvidesSamples={mftProvidesOutputSamples})",
                     LoggingTarget.Runtime,
                     LogLevel.Debug);
             }
@@ -305,6 +175,135 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
             {
                 releaseResources();
                 throw new InvalidOperationException($"Failed to initialize MFT D3D11 encoder: {ex.Message}", ex);
+            }
+        }
+
+        private void applyCodecApiSettings(
+            ReplayerRateControlMode rcMode,
+            int targetBitrate,
+            int maxBitrate,
+            int qualityVsSpeed,
+            uint gopFrames,
+            bool lowLatency)
+        {
+            if (transform == null)
+                return;
+
+            // Keep legacy transform attribute fallbacks for MFTs that read them directly
+            try { transform.Attributes.Set(MftCodecApi.CODECAPI_AVLowLatencyMode, lowLatency ? (uint)1 : (uint)0); }
+            catch { }
+
+            try { transform.Attributes.Set(MftCodecApi.CODECAPI_AVEncMPVDefaultBPictureCount, (uint)0); }
+            catch { }
+
+            try { transform.Attributes.Set(MftCodecApi.CODECAPI_AVEncCommonRealTime, lowLatency ? (uint)1 : (uint)0); }
+            catch { }
+
+            using var codecApi = MftCodecApi.TryQuery(transform);
+
+            if (codecApi == null)
+            {
+                Logger.Log("Replayer MFT: ICodecAPI unavailable on this encoder; only basic output media type settings applied.",
+                    LoggingTarget.Runtime, LogLevel.Debug);
+                return;
+            }
+
+            // Always enforce 0 B-frames (IPPP) for current mux pipeline
+            if (codecApi.IsSupported(MftCodecApi.CODECAPI_AVEncMPVDefaultBPictureCount))
+                codecApi.TrySetUInt32(MftCodecApi.CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+
+            // Tuning -> LowLatency / RealTime
+            if (codecApi.IsSupported(MftCodecApi.CODECAPI_AVLowLatencyMode))
+                codecApi.TrySetBool(MftCodecApi.CODECAPI_AVLowLatencyMode, lowLatency);
+
+            if (codecApi.IsSupported(MftCodecApi.CODECAPI_AVEncCommonRealTime))
+                codecApi.TrySetBool(MftCodecApi.CODECAPI_AVEncCommonRealTime, lowLatency);
+
+            // Rate Control Mode
+            if (codecApi.IsSupported(MftCodecApi.CODECAPI_AVEncCommonRateControlMode))
+            {
+                if (!codecApi.TrySetUInt32(MftCodecApi.CODECAPI_AVEncCommonRateControlMode, (uint)rcMode))
+                    Logger.Log($"Replayer MFT: Failed to set RateControlMode={rcMode}", LoggingTarget.Runtime, LogLevel.Debug);
+            }
+
+            if (rcMode == ReplayerRateControlMode.Quality)
+            {
+                // Prefer exact QP (0-51) when supported; otherwise map CRF 0-51 -> Quality 0-100
+                bool setQp = false;
+                if (codecApi.IsSupported(MftCodecApi.CODECAPI_AVEncVideoEncodeQP))
+                    setQp = codecApi.TrySetUInt64(MftCodecApi.CODECAPI_AVEncVideoEncodeQP, (ulong)crf);
+
+                if (!setQp && codecApi.IsSupported(MftCodecApi.CODECAPI_AVEncCommonQuality))
+                {
+                    uint quality = (uint)Math.Clamp((int)Math.Round((51 - crf) * 100.0 / 51.0), 0, 100);
+                    codecApi.TrySetUInt32(MftCodecApi.CODECAPI_AVEncCommonQuality, quality);
+                }
+            }
+            else
+            {
+                if (codecApi.IsSupported(MftCodecApi.CODECAPI_AVEncCommonMeanBitRate))
+                    codecApi.TrySetUInt32(MftCodecApi.CODECAPI_AVEncCommonMeanBitRate, (uint)targetBitrate);
+
+                if (VideoEncoderOptions.UsesMaxBitrate(rcMode) && codecApi.IsSupported(MftCodecApi.CODECAPI_AVEncCommonMaxBitRate))
+                    codecApi.TrySetUInt32(MftCodecApi.CODECAPI_AVEncCommonMaxBitRate, (uint)maxBitrate);
+
+                if (rcMode is ReplayerRateControlMode.LowDelayVBR or ReplayerRateControlMode.GlobalLowDelayVBR
+                    && codecApi.IsSupported(MftCodecApi.CODECAPI_AVEncCommonBufferSize))
+                {
+                    uint bufSize = (uint)Math.Max((long)targetBitrate * 2 / Math.Max(1, fps), 65_536);
+                    codecApi.TrySetUInt32(MftCodecApi.CODECAPI_AVEncCommonBufferSize, bufSize);
+                }
+            }
+
+            // Quality vs Speed (Preset)
+            if (codecApi.IsSupported(MftCodecApi.CODECAPI_AVEncCommonQualityVsSpeed))
+            {
+                uint qvsValue = (uint)Math.Clamp(qualityVsSpeed, 0, 100);
+                if (codecApi.TryGetUInt32Range(MftCodecApi.CODECAPI_AVEncCommonQualityVsSpeed, out uint minQvs, out uint maxQvs, out _))
+                    qvsValue = Math.Clamp(qvsValue, minQvs, maxQvs);
+                codecApi.TrySetUInt32(MftCodecApi.CODECAPI_AVEncCommonQualityVsSpeed, qvsValue);
+            }
+
+            // GOP size (keyframe interval in frames)
+            if (codecApi.IsSupported(MftCodecApi.CODECAPI_AVEncMPVGOPSize))
+                codecApi.TrySetUInt32(MftCodecApi.CODECAPI_AVEncMPVGOPSize, gopFrames);
+        }
+
+        private void setOutputMediaType(int targetBitrate, uint? mfProfile)
+        {
+            if (transform == null)
+                return;
+
+            void apply(bool includeProfile)
+            {
+                using var outputType = MediaFactory.MFCreateMediaType();
+                outputType.Set(MediaTypeAttributeKeys.MajorType, MediaTypeGuids.Video);
+                outputType.Set(MediaTypeAttributeKeys.Subtype, targetCodecGuid);
+                outputType.Set(MediaTypeAttributeKeys.AvgBitrate, targetBitrate);
+                outputType.Set(MediaTypeAttributeKeys.FrameSize, ((ulong)width << 32) | (uint)height);
+                outputType.Set(MediaTypeAttributeKeys.FrameRate, ((ulong)fps << 32) | 1);
+                outputType.Set(MediaTypeAttributeKeys.PixelAspectRatio, ((ulong)1 << 32) | 1);
+                outputType.Set(MediaTypeAttributeKeys.InterlaceMode, (int)VideoInterlaceMode.Progressive);
+                outputType.Set(MediaTypeAttributeKeys.VideoNominalRange, (uint)NominalRange.Range16_235);
+                outputType.Set(MediaTypeAttributeKeys.YuvMatrix, (uint)VideoTransferMatrix.Bt709);
+                outputType.Set(MediaTypeAttributeKeys.VideoPrimaries, (uint)VideoPrimaries.Bt709);
+                outputType.Set(MediaTypeAttributeKeys.TransferFunction, (uint)VideoTransferFunction.Func709);
+
+                if (includeProfile && mfProfile.HasValue)
+                    outputType.Set(MftCodecApi.MF_MT_MPEG2_PROFILE, mfProfile.Value);
+
+                transform.SetOutputType(0, outputType, 0);
+            }
+
+            try
+            {
+                apply(includeProfile: true);
+            }
+            catch (Exception ex) when (mfProfile.HasValue)
+            {
+                Logger.Log($"Replayer MFT: Output profile {mfProfile.Value} rejected ({ex.Message}), retrying with encoder default profile.",
+                    LoggingTarget.Runtime, LogLevel.Debug);
+                apply(includeProfile: false);
             }
         }
 

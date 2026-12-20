@@ -59,6 +59,13 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Nvenc
 
         public static readonly Guid NV_ENC_CODEC_PROFILE_AUTOSELECT_GUID = new Guid("bfd6f8e7-233c-4341-8b3e-4818523803f4");
 
+        // Codec Profile GUIDs
+        public static readonly Guid NV_ENC_H264_PROFILE_BASELINE_GUID = new Guid("0727bcaa-78c4-4c83-8c2f-ef3dff267c6a");
+        public static readonly Guid NV_ENC_H264_PROFILE_MAIN_GUID = new Guid("60b5c1d4-67fe-4790-94d5-c4726d7b6e6d");
+        public static readonly Guid NV_ENC_H264_PROFILE_HIGH_GUID = new Guid("e7cbc309-4f7a-4b89-af2a-d537c92be310");
+        public static readonly Guid NV_ENC_HEVC_PROFILE_MAIN_GUID = new Guid("b514c39a-b55b-40fa-878f-f1253b4dfdec");
+        public static readonly Guid NV_ENC_AV1_PROFILE_MAIN_GUID = new Guid("5f2a39f5-f14e-4f95-9a9e-b76d568fcf97");
+
         public const uint NV_ENC_DEVICE_TYPE_DIRECTX = 0;
         public const uint NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX = 0;
 

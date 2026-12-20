@@ -234,6 +234,89 @@ namespace osu.Game.Rulesets.Replayer.Localisation
         /// </summary>
         public static LocalisableString StartRender => new TranslatableString(getKey(@"start_render"), @"Start Render");
 
+        public static LocalisableString VideoSettingsMode => new TranslatableString(getKey(@"video_settings_mode"), @"Settings Mode");
+        public static LocalisableString VideoSettingsModeBasic => new TranslatableString(getKey(@"video_settings_mode_basic"), @"Basic");
+        public static LocalisableString VideoSettingsModeAdvanced => new TranslatableString(getKey(@"video_settings_mode_advanced"), @"Advanced");
+
+        public static LocalisableString RateControl => new TranslatableString(getKey(@"rate_control"), @"Rate Control");
+        public static LocalisableString RateControlCBR => new TranslatableString(getKey(@"rate_control_cbr"), @"CBR (Constant Bitrate)");
+        public static LocalisableString RateControlPeakConstrainedVBR => new TranslatableString(getKey(@"rate_control_peak_vbr"), @"Peak-Constrained VBR");
+        public static LocalisableString RateControlUnconstrainedVBR => new TranslatableString(getKey(@"rate_control_unconstrained_vbr"), @"Unconstrained VBR");
+        public static LocalisableString RateControlQuality => new TranslatableString(getKey(@"rate_control_quality"), @"Quality (CQP / QP)");
+        public static LocalisableString RateControlLowDelayVBR => new TranslatableString(getKey(@"rate_control_low_delay_vbr"), @"Low-Delay VBR");
+        public static LocalisableString RateControlGlobalVBR => new TranslatableString(getKey(@"rate_control_global_vbr"), @"Global VBR");
+        public static LocalisableString RateControlGlobalLowDelayVBR => new TranslatableString(getKey(@"rate_control_global_low_delay_vbr"), @"Global Low-Delay VBR");
+
+        public static LocalisableString RateControlCBRTooltip => new TranslatableString(getKey(@"rate_control_cbr_tooltip"),
+            @"Maintains a fixed bitrate throughout for predictable file size, though complex backgrounds or dense hit-object scenes may lose quality.");
+
+        public static LocalisableString RateControlPeakConstrainedVBRTooltip => new TranslatableString(getKey(@"rate_control_peak_vbr_tooltip"),
+            @"Dynamically adjusts bitrate to scene complexity while capping peaks at Max Bitrate; balances quality and file size.");
+
+        public static LocalisableString RateControlUnconstrainedVBRTooltip => new TranslatableString(getKey(@"rate_control_unconstrained_vbr_tooltip"),
+            @"Adjusts bitrate freely around the target average with no peak cap; offers more consistent quality with less predictable size.");
+
+        public static LocalisableString RateControlQualityTooltip => new TranslatableString(getKey(@"rate_control_quality_tooltip"),
+            @"Encodes at a fixed quality with variable bitrate; recommended for consistent quality, though file size varies.");
+
+        public static LocalisableString RateControlLowDelayVBRTooltip => new TranslatableString(getKey(@"rate_control_low_delay_vbr_tooltip"),
+            @"Uses a smaller rate-control buffer to minimize latency with a peak cap; rarely needed for offline replay rendering.");
+
+        public static LocalisableString RateControlGlobalVBRTooltip => new TranslatableString(getKey(@"rate_control_global_vbr_tooltip"),
+            @"Allocates variable bitrate over a longer window for global balance across the video; behavior depends on the GPU driver.");
+
+        public static LocalisableString RateControlGlobalLowDelayVBRTooltip => new TranslatableString(getKey(@"rate_control_global_low_delay_vbr_tooltip"),
+            @"Combines global bitrate allocation with a low-latency buffer and peak cap; only useful when specifically required.");
+
+        public static LocalisableString EstimatedFileSize(string sizeText) => new TranslatableString(getKey(@"estimated_file_size"), @"Estimated size: {0}", sizeText);
+        public static LocalisableString EstimatedFileSizeUnknown => new TranslatableString(getKey(@"estimated_file_size_unknown"), @"Cannot estimate");
+
+        public static LocalisableString VideoBitrate => new TranslatableString(getKey(@"video_bitrate"), @"Bitrate (e.g. 10M, 15000k)");
+        public static LocalisableString VideoMaxBitrate => new TranslatableString(getKey(@"video_max_bitrate"), @"Max Bitrate (e.g. 20M, 25000k)");
+        public static LocalisableString BitratePlaceholder => new TranslatableString(getKey(@"bitrate_placeholder"), @"e.g. 10M / 15000k / 10000000");
+
+        public static LocalisableString BitrateInvalidWarning(string fallback) =>
+            new TranslatableString(getKey(@"bitrate_invalid_warning"), @"Invalid bitrate format (supported: 100k - 500M, e.g. 10M or 15000k). Reverted to {0}.", fallback);
+
+        public static LocalisableString VideoProfile => new TranslatableString(getKey(@"video_profile"), @"Profile");
+        public static LocalisableString ProfileAuto => new TranslatableString(getKey(@"profile_auto"), @"Auto");
+        public static LocalisableString ProfileBaseline => new TranslatableString(getKey(@"profile_baseline"), @"Baseline");
+        public static LocalisableString ProfileMain => new TranslatableString(getKey(@"profile_main"), @"Main");
+        public static LocalisableString ProfileHigh => new TranslatableString(getKey(@"profile_high"), @"High");
+
+        public static LocalisableString VideoPreset => new TranslatableString(getKey(@"video_preset"), @"Preset");
+        public static LocalisableString PresetP1 => new TranslatableString(getKey(@"preset_p1"), @"P1 (Fastest)");
+        public static LocalisableString PresetP2 => new TranslatableString(getKey(@"preset_p2"), @"P2 (Faster)");
+        public static LocalisableString PresetP3 => new TranslatableString(getKey(@"preset_p3"), @"P3 (Fast)");
+        public static LocalisableString PresetP4 => new TranslatableString(getKey(@"preset_p4"), @"P4 (Medium)");
+        public static LocalisableString PresetP5 => new TranslatableString(getKey(@"preset_p5"), @"P5 (Slow)");
+        public static LocalisableString PresetP6 => new TranslatableString(getKey(@"preset_p6"), @"P6 (Slower)");
+        public static LocalisableString PresetP7 => new TranslatableString(getKey(@"preset_p7"), @"P7 (Best Quality)");
+        public static LocalisableString QualityVsSpeed => new TranslatableString(getKey(@"quality_vs_speed"), @"Quality vs Speed (0 fast, 100 quality)");
+
+        public static LocalisableString VideoTuning => new TranslatableString(getKey(@"video_tuning"), @"Tuning");
+        public static LocalisableString TuningHighQuality => new TranslatableString(getKey(@"tuning_high_quality"), @"High Quality");
+        public static LocalisableString TuningLowLatency => new TranslatableString(getKey(@"tuning_low_latency"), @"Low Latency");
+        public static LocalisableString TuningUltraLowLatency => new TranslatableString(getKey(@"tuning_ultra_low_latency"), @"Ultra Low Latency");
+
+        public static LocalisableString GopInterval => new TranslatableString(getKey(@"gop_interval"), @"Keyframe Interval / GOP (seconds)");
+
+        public static LocalisableString ProbingEncoderCapabilities => new TranslatableString(getKey(@"probing_encoder_capabilities"), @"Detecting encoder capabilities...");
+
+        public static LocalisableString UnsupportedCapabilitiesNotice(string items) =>
+            new TranslatableString(getKey(@"unsupported_capabilities_notice"), @"Current hardware encoder does not report support for: {0}. Unsupported options are disabled or filtered.", items);
+
+        public static LocalisableString CapabilityProbeFallbackNotice =>
+            new TranslatableString(getKey(@"capability_probe_fallback_notice"), @"Could not query MFT capabilities for this encoder; showing default options.");
+
+        public static LocalisableString CapabilityRateControlUnenumerated => new TranslatableString(getKey(@"cap_rc_unenumerated"), @"rate control list");
+        public static LocalisableString CapabilityQualityQp => new TranslatableString(getKey(@"cap_quality_qp"), @"Quality/QP");
+        public static LocalisableString CapabilityMaxBitrate => new TranslatableString(getKey(@"cap_max_bitrate"), @"Max Bitrate");
+        public static LocalisableString CapabilityQualityVsSpeed => new TranslatableString(getKey(@"cap_qvs"), @"Preset / Quality vs Speed");
+        public static LocalisableString CapabilityGop => new TranslatableString(getKey(@"cap_gop"), @"GOP Interval");
+        public static LocalisableString CapabilityTuning => new TranslatableString(getKey(@"cap_tuning"), @"Tuning");
+        public static LocalisableString CapabilityCodecApi => new TranslatableString(getKey(@"cap_codec_api"), @"ICodecAPI");
+
         private static string getKey(string key) => $@"{prefix}:{key}";
     }
 }

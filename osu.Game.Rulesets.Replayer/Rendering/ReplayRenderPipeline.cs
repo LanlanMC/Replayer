@@ -673,13 +673,25 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                 audioFilePath = ExtractBeatmapAudioTrack(workingBeatmap);
             }
 
+            string bitrateText = ReplayerConfig.Get(ReplayerSetting.VideoBitrate, "10M");
+            string maxBitrateText = ReplayerConfig.Get(ReplayerSetting.VideoMaxBitrate, "20M");
+
             var options = new VideoEncoderOptions
             {
                 Width = width,
                 Height = height,
                 FPS = ReplayerConfig.Get(ReplayerSetting.Framerate, 60),
                 EncoderType = ReplayerConfig.Get(ReplayerSetting.VideoEncoder, ReplayerEncoderType.Auto),
+                VideoSettingsMode = ReplayerConfig.Get(ReplayerSetting.VideoSettingsMode, ReplayerVideoSettingsMode.Basic),
+                RateControlMode = ReplayerConfig.Get(ReplayerSetting.VideoRateControl, ReplayerRateControlMode.CBR),
                 CRF = ReplayerConfig.Get(ReplayerSetting.VideoCRF, 18),
+                BitrateBps = VideoEncoderOptions.ParseBitrateOrDefault(bitrateText, VideoEncoderOptions.DEFAULT_BITRATE_BPS),
+                MaxBitrateBps = VideoEncoderOptions.ParseBitrateOrDefault(maxBitrateText, VideoEncoderOptions.DEFAULT_MAX_BITRATE_BPS),
+                Profile = ReplayerConfig.Get(ReplayerSetting.VideoProfile, ReplayerVideoProfile.Auto),
+                NvencPreset = ReplayerConfig.Get(ReplayerSetting.VideoNvencPreset, ReplayerNvencPreset.P4),
+                QualityVsSpeed = ReplayerConfig.Get(ReplayerSetting.VideoQualityVsSpeed, 50),
+                Tuning = ReplayerConfig.Get(ReplayerSetting.VideoTuning, ReplayerVideoTuning.HighQuality),
+                GopSeconds = ReplayerConfig.Get(ReplayerSetting.VideoGopSeconds, 2),
                 VideoOnly = videoOnly,
                 AudioBitrate = ReplayerConfig.Get(ReplayerSetting.AudioBitrate, 320),
                 FFmpegPath = ffmpegPath,
@@ -758,8 +770,15 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                 descParts.Add($"Score: {player} | {scoreInfo.Rank} | {scoreInfo.TotalScore:N0} | {scoreInfo.Accuracy * 100:0.00}% | {scoreInfo.MaxCombo}x | +{modsText}{ppText}");
             }
 
+            var effectiveRc = options.EffectiveRateControlMode;
+            string rateControlDesc = VideoEncoderOptions.UsesTargetBitrate(effectiveRc)
+                ? VideoEncoderOptions.UsesMaxBitrate(effectiveRc)
+                    ? $"{effectiveRc} {VideoEncoderOptions.FormatBitrate(options.BitrateBps)}/{VideoEncoderOptions.FormatBitrate(Math.Max(options.BitrateBps, options.MaxBitrateBps))}"
+                    : $"{effectiveRc} {VideoEncoderOptions.FormatBitrate(options.BitrateBps)}"
+                : $"CRF {options.CRF}";
+
             descParts.Add(
-                $"Render: {options.Width}x{options.Height}@{options.FPS}fps | {options.EncoderType} | CRF {options.CRF} | Dim {options.BackgroundDim:P0} | Rate {options.AudioPlaybackRate:0.##}x");
+                $"Render: {options.Width}x{options.Height}@{options.FPS}fps | {options.EncoderType} | {rateControlDesc} | Dim {options.BackgroundDim:P0} | Rate {options.AudioPlaybackRate:0.##}x");
             metadata["description"] = string.Join(" | ", descParts);
 
             var payload = new
@@ -823,7 +842,17 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                     height = options.Height,
                     fps = options.FPS,
                     encoder = options.EncoderType.ToString(),
+                    videoSettingsMode = options.VideoSettingsMode.ToString(),
+                    rateControl = options.EffectiveRateControlMode.ToString(),
                     crf = options.CRF,
+                    bitrateBps = VideoEncoderOptions.UsesTargetBitrate(effectiveRc) ? options.BitrateBps : (int?)null,
+                    maxBitrateBps = VideoEncoderOptions.UsesMaxBitrate(effectiveRc) ? Math.Max(options.BitrateBps, options.MaxBitrateBps) : (int?)null,
+                    profile = options.EffectiveProfile.ToString(),
+                    preset = VideoEncoderOptions.IsNvencEncoder(options.EncoderType)
+                        ? options.EffectiveNvencPreset.ToString()
+                        : $"QvS={options.EffectiveQualityVsSpeed}",
+                    tuning = options.EffectiveTuning.ToString(),
+                    gopSeconds = options.EffectiveGopSeconds,
                     videoOnly = options.VideoOnly,
                     audioBitrateKbps = options.AudioBitrate,
                     playbackRate = Math.Round(options.AudioPlaybackRate, 4),

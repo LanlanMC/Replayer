@@ -16,6 +16,7 @@ using osu.Framework.Graphics.Containers;
 using osu.Framework.Graphics.Cursor;
 using osu.Framework.Graphics.Shapes;
 using osu.Framework.Graphics.Sprites;
+using osu.Framework.Graphics.UserInterface;
 using osu.Framework.Input.Events;
 using osu.Framework.Localisation;
 using osu.Framework.Logging;
@@ -82,6 +83,9 @@ namespace osu.Game.Rulesets.Replayer.UI
         [Resolved]
         private OsuColour colours { get; set; } = null!;
 
+        [Resolved]
+        private LocalisationManager? localisation { get; set; }
+
         [Cached]
         private OverlayColourProvider colourProvider = new OverlayColourProvider(OverlayColourScheme.Purple);
 
@@ -91,12 +95,39 @@ namespace osu.Game.Rulesets.Replayer.UI
         private Bindable<bool>? debugBindable;
         private BindableNumber<int>? framerateBindable;
         private Bindable<ReplayerEncoderType>? encoderBindable;
+        private Bindable<ReplayerVideoSettingsMode>? videoSettingsModeBindable;
+        private Bindable<ReplayerRateControlMode>? rateControlBindable;
         private BindableNumber<int>? crfBindable;
+        private Bindable<string>? bitrateBindable;
+        private Bindable<string>? maxBitrateBindable;
+        private Bindable<ReplayerVideoProfile>? profileBindable;
+        private Bindable<ReplayerNvencPreset>? nvencPresetBindable;
+        private BindableNumber<int>? qualityVsSpeedBindable;
+        private Bindable<ReplayerVideoTuning>? tuningBindable;
+        private BindableNumber<int>? gopSecondsBindable;
         private Bindable<string>? outputDirBindable;
         private Bindable<bool>? showHudBindable;
         private Bindable<bool>? recordResultsBindable;
         private BindableNumber<int>? resultsDurationBindable;
         private Bindable<bool>? skipIntroBindable;
+
+        private FormDropdown<ReplayerRateControlMode>? rateControlDropdown;
+        private FormDropdown<ReplayerVideoProfile>? profileDropdown;
+        private BindableBool? showQualityRow;
+        private BindableBool? showAdvancedSection;
+        private BindableBool? showBitrateRow;
+        private BindableBool? showMaxBitrateRow;
+        private BindableBool? showNvencPresetRow;
+        private BindableBool? showQualityVsSpeedRow;
+        private BindableBool? showCapabilityNotice;
+        private OsuTextFlowContainer? capabilityNoticeFlow;
+        private OsuSpriteText? estimatedFileSizeText;
+        private string lastValidBitrate = "10M";
+        private string lastValidMaxBitrate = "20M";
+        private EncoderCapabilities? currentCapabilities;
+        private bool isProbingCapabilities;
+        private LocalisableString? validationWarningMessage;
+        private int probeGeneration;
 
         public override void OnEntering(ScreenTransitionEvent e)
         {
@@ -464,28 +495,80 @@ namespace osu.Game.Rulesets.Replayer.UI
                         Spacing = new Vector2(0, 8),
                         Children =
                         [
-                            new FillFlowContainer
+                            new Container
                             {
-                                AutoSizeAxes = Axes.Both,
-                                Direction = FillDirection.Horizontal,
-                                Spacing = new Vector2(8, 0),
+                                RelativeSizeAxes = Axes.X,
+                                AutoSizeAxes = Axes.Y,
                                 Children =
                                 [
-                                    new SpriteIcon
+                                    new FillFlowContainer
                                     {
-                                        Icon = FontAwesome.Solid.Film,
-                                        Size = new Vector2(20),
-                                        Colour = colourProvider.Light1,
+                                        AutoSizeAxes = Axes.Both,
+                                        Direction = FillDirection.Horizontal,
+                                        Spacing = new Vector2(8, 0),
                                         Anchor = Anchor.CentreLeft,
-                                        Origin = Anchor.CentreLeft
+                                        Origin = Anchor.CentreLeft,
+                                        Children =
+                                        [
+                                            new SpriteIcon
+                                            {
+                                                Icon = FontAwesome.Solid.Film,
+                                                Size = new Vector2(20),
+                                                Colour = colourProvider.Light1,
+                                                Anchor = Anchor.CentreLeft,
+                                                Origin = Anchor.CentreLeft
+                                            },
+                                            new OsuSpriteText
+                                            {
+                                                Text = ReplayerStrings.SettingsHeader,
+                                                Font = OsuFont.Torus.With(size: 20, weight: FontWeight.Bold),
+                                                Colour = colourProvider.Content1,
+                                                Anchor = Anchor.CentreLeft,
+                                                Origin = Anchor.CentreLeft
+                                            }
+                                        ]
                                     },
-                                    new OsuSpriteText
+                                    new Container
                                     {
-                                        Text = ReplayerStrings.SettingsHeader,
-                                        Font = OsuFont.Torus.With(size: 20, weight: FontWeight.Bold),
-                                        Colour = colourProvider.Content1,
-                                        Anchor = Anchor.CentreLeft,
-                                        Origin = Anchor.CentreLeft
+                                        AutoSizeAxes = Axes.Both,
+                                        Anchor = Anchor.CentreRight,
+                                        Origin = Anchor.CentreRight,
+                                        Masking = true,
+                                        CornerRadius = 8,
+                                        Children =
+                                        [
+                                            new Box
+                                            {
+                                                RelativeSizeAxes = Axes.Both,
+                                                Colour = colourProvider.Background4.Opacity(0.85f)
+                                            },
+                                            new FillFlowContainer
+                                            {
+                                                AutoSizeAxes = Axes.Both,
+                                                Direction = FillDirection.Horizontal,
+                                                Padding = new MarginPadding { Horizontal = 10, Vertical = 4 },
+                                                Spacing = new Vector2(6, 0),
+                                                Children =
+                                                [
+                                                    new SpriteIcon
+                                                    {
+                                                        Icon = FontAwesome.Solid.Hdd,
+                                                        Size = new Vector2(12),
+                                                        Colour = colourProvider.Light2,
+                                                        Anchor = Anchor.CentreLeft,
+                                                        Origin = Anchor.CentreLeft
+                                                    },
+                                                    estimatedFileSizeText = new OsuSpriteText
+                                                    {
+                                                        Text = ReplayerStrings.EstimatedFileSize(string.Empty),
+                                                        Font = OsuFont.GetFont(size: 13, weight: FontWeight.SemiBold),
+                                                        Colour = colourProvider.Content1,
+                                                        Anchor = Anchor.CentreLeft,
+                                                        Origin = Anchor.CentreLeft
+                                                    }
+                                                ]
+                                            }
+                                        ]
                                     }
                                 ]
                             },
@@ -867,11 +950,141 @@ namespace osu.Game.Rulesets.Replayer.UI
             config.BindWith(ReplayerSetting.Debug, debugBindable);
 
             framerateBindable = getIntBindable(config, ReplayerSetting.Framerate, 60, 15, 240);
+            videoSettingsModeBindable = new Bindable<ReplayerVideoSettingsMode>(ReplayerVideoSettingsMode.Basic);
+            config.BindWith(ReplayerSetting.VideoSettingsMode, videoSettingsModeBindable);
+
+            rateControlBindable = new Bindable<ReplayerRateControlMode>(ReplayerRateControlMode.CBR);
+            config.BindWith(ReplayerSetting.VideoRateControl, rateControlBindable);
+
             crfBindable = getIntBindable(config, ReplayerSetting.VideoCRF, 18, 0, 51);
+
+            bitrateBindable = new Bindable<string>("10M");
+            config.BindWith(ReplayerSetting.VideoBitrate, bitrateBindable);
+            if (!VideoEncoderOptions.TryParseBitrate(bitrateBindable.Value, out _))
+                bitrateBindable.Value = "10M";
+            lastValidBitrate = bitrateBindable.Value;
+
+            maxBitrateBindable = new Bindable<string>("20M");
+            config.BindWith(ReplayerSetting.VideoMaxBitrate, maxBitrateBindable);
+            if (!VideoEncoderOptions.TryParseBitrate(maxBitrateBindable.Value, out _))
+                maxBitrateBindable.Value = "20M";
+            lastValidMaxBitrate = maxBitrateBindable.Value;
+
+            profileBindable = new Bindable<ReplayerVideoProfile>(ReplayerVideoProfile.Auto);
+            config.BindWith(ReplayerSetting.VideoProfile, profileBindable);
+
+            nvencPresetBindable = new Bindable<ReplayerNvencPreset>(ReplayerNvencPreset.P4);
+            config.BindWith(ReplayerSetting.VideoNvencPreset, nvencPresetBindable);
+
+            qualityVsSpeedBindable = getIntBindable(config, ReplayerSetting.VideoQualityVsSpeed, 50, 0, 100);
+
+            tuningBindable = new Bindable<ReplayerVideoTuning>(ReplayerVideoTuning.HighQuality);
+            config.BindWith(ReplayerSetting.VideoTuning, tuningBindable);
+
+            gopSecondsBindable = getIntBindable(config, ReplayerSetting.VideoGopSeconds, 2, 1, 10);
+
+            showQualityRow = new BindableBool(true);
+            showAdvancedSection = new BindableBool(false);
+            showBitrateRow = new BindableBool(false);
+            showMaxBitrateRow = new BindableBool(false);
+            showNvencPresetRow = new BindableBool(false);
+            showQualityVsSpeedRow = new BindableBool(false);
+            showCapabilityNotice = new BindableBool(false);
+
+            rateControlDropdown = new TooltipFormDropdown<ReplayerRateControlMode>
+            {
+                Caption = ReplayerStrings.RateControl,
+                Current = rateControlBindable,
+                Items = Enum.GetValues<ReplayerRateControlMode>(),
+                ItemTooltipText = getRateControlTooltip
+            };
+
+            profileDropdown = new FormDropdown<ReplayerVideoProfile>
+            {
+                Caption = ReplayerStrings.VideoProfile,
+                Current = profileBindable,
+                Items = VideoEncoderOptions.GetValidProfiles(encoderBindable.Value)
+            };
+
+            var bitrateTextBox = new FormTextBox
+            {
+                Caption = ReplayerStrings.VideoBitrate,
+                PlaceholderText = ReplayerStrings.BitratePlaceholder,
+                Current = bitrateBindable,
+                SelectAllOnFocus = true
+            };
+            bitrateTextBox.OnCommit += (_, _) => validateBitrateInput(bitrateBindable, ref lastValidBitrate);
+
+            var maxBitrateTextBox = new FormTextBox
+            {
+                Caption = ReplayerStrings.VideoMaxBitrate,
+                PlaceholderText = ReplayerStrings.BitratePlaceholder,
+                Current = maxBitrateBindable,
+                SelectAllOnFocus = true
+            };
+            maxBitrateTextBox.OnCommit += (_, _) => validateBitrateInput(maxBitrateBindable, ref lastValidMaxBitrate);
+
+            capabilityNoticeFlow = new OsuTextFlowContainer(t =>
+            {
+                t.Font = OsuFont.GetFont(size: 12);
+                t.Colour = colours.YellowLight;
+            })
+            {
+                RelativeSizeAxes = Axes.X,
+                AutoSizeAxes = Axes.Y,
+                Padding = new MarginPadding { Horizontal = 10, Top = 2, Bottom = 4 }
+            };
+
+            videoSettingsModeBindable.BindValueChanged(_ =>
+            {
+                validationWarningMessage = null;
+                updateVideoVisibility();
+                updateCapabilityNotice();
+                updateEstimatedFileSize();
+
+                if (videoSettingsModeBindable.Value == ReplayerVideoSettingsMode.Advanced && encoderBindable != null)
+                    probeEncoderCapabilities(encoderBindable.Value);
+            });
+
+            rateControlBindable.BindValueChanged(_ =>
+            {
+                validationWarningMessage = null;
+                updateVideoVisibility();
+                updateCapabilityNotice();
+                updateEstimatedFileSize();
+            });
+
+            bitrateBindable.BindValueChanged(_ => updateEstimatedFileSize());
+            videoOnlyBindable.BindValueChanged(_ => updateEstimatedFileSize());
+            audioBitrateBindable.BindValueChanged(_ => updateEstimatedFileSize());
+            recordResultsBindable.BindValueChanged(_ => updateEstimatedFileSize());
+            resultsDurationBindable.BindValueChanged(_ => updateEstimatedFileSize());
+            skipIntroBindable.BindValueChanged(_ => updateEstimatedFileSize());
+
+            encoderBindable.BindValueChanged(e =>
+            {
+                validationWarningMessage = null;
+                refreshProfileItemsForEncoder(e.NewValue, currentCapabilities);
+                updateVideoVisibility();
+                probeEncoderCapabilities(e.NewValue);
+            });
+
+            updateVideoVisibility();
+            updateEstimatedFileSize();
+            var cachedCaps = HardwareEncoderDetector.TryGetCachedCapabilities(encoderBindable.Value);
+            if (cachedCaps != null)
+                applyCapabilities(cachedCaps);
+            else if (videoSettingsModeBindable.Value == ReplayerVideoSettingsMode.Advanced)
+                probeEncoderCapabilities(encoderBindable.Value);
 
             return
             [
                 createSectionCard(ReplayerStrings.SectionVideo, FontAwesome.Solid.Video,
+                    new SettingsItemV2(new FormEnumDropdown<ReplayerVideoSettingsMode>
+                    {
+                        Caption = ReplayerStrings.VideoSettingsMode,
+                        Current = videoSettingsModeBindable
+                    }),
                     new SettingsItemV2(new FormSliderBar<int>
                     {
                         Caption = ReplayerStrings.TargetFramerate,
@@ -879,12 +1092,70 @@ namespace osu.Game.Rulesets.Replayer.UI
                         KeyboardStep = 10
                     }),
                     new SettingsItemV2(CreateEncoderDropdown(availableEncoders, cachedEncoders == null)),
-                    new SettingsItemV2(new FormSliderBar<int>
-                    {
-                        Caption = ReplayerStrings.VideoQuality,
-                        Current = crfBindable,
-                        KeyboardStep = 1
-                    })
+                    createCollapsibleRow(
+                        new SettingsItemV2(rateControlDropdown),
+                        showAdvancedSection
+                    ),
+                    createCollapsibleRow(
+                        new SettingsItemV2(new FormSliderBar<int>
+                        {
+                            Caption = ReplayerStrings.VideoQuality,
+                            Current = crfBindable,
+                            KeyboardStep = 1
+                        }),
+                        showQualityRow
+                    ),
+                    createCollapsibleRow(
+                        new SettingsItemV2(bitrateTextBox),
+                        showBitrateRow
+                    ),
+                    createCollapsibleRow(
+                        new SettingsItemV2(maxBitrateTextBox),
+                        showMaxBitrateRow
+                    ),
+                    createCollapsibleRow(
+                        new SettingsItemV2(profileDropdown),
+                        showAdvancedSection
+                    ),
+                    createCollapsibleRow(
+                        new SettingsItemV2(new FormEnumDropdown<ReplayerNvencPreset>
+                        {
+                            Caption = ReplayerStrings.VideoPreset,
+                            Current = nvencPresetBindable
+                        }),
+                        showNvencPresetRow
+                    ),
+                    createCollapsibleRow(
+                        new SettingsItemV2(new FormSliderBar<int>
+                        {
+                            Caption = ReplayerStrings.QualityVsSpeed,
+                            Current = qualityVsSpeedBindable,
+                            KeyboardStep = 5
+                        }),
+                        showQualityVsSpeedRow
+                    ),
+                    createCollapsibleRow(
+                        new SettingsItemV2(new FormEnumDropdown<ReplayerVideoTuning>
+                        {
+                            Caption = ReplayerStrings.VideoTuning,
+                            Current = tuningBindable
+                        }),
+                        showAdvancedSection
+                    ),
+                    createCollapsibleRow(
+                        new SettingsItemV2(new FormSliderBar<int>
+                        {
+                            Caption = ReplayerStrings.GopInterval,
+                            Current = gopSecondsBindable,
+                            KeyboardStep = 1,
+                            TransferValueOnCommit = true
+                        }),
+                        showAdvancedSection
+                    ),
+                    createCollapsibleRow(
+                        capabilityNoticeFlow,
+                        showCapabilityNotice
+                    )
                 ),
                 createSectionCard(ReplayerStrings.SectionAudio, FontAwesome.Solid.VolumeUp,
                     new SettingsItemV2(new FormCheckBox
@@ -1012,6 +1283,423 @@ namespace osu.Game.Rulesets.Replayer.UI
             return bindable;
         }
 
+        private static LocalisableString getRateControlTooltip(ReplayerRateControlMode mode) => mode switch
+        {
+            ReplayerRateControlMode.CBR => ReplayerStrings.RateControlCBRTooltip,
+            ReplayerRateControlMode.PeakConstrainedVBR => ReplayerStrings.RateControlPeakConstrainedVBRTooltip,
+            ReplayerRateControlMode.UnconstrainedVBR => ReplayerStrings.RateControlUnconstrainedVBRTooltip,
+            ReplayerRateControlMode.Quality => ReplayerStrings.RateControlQualityTooltip,
+            ReplayerRateControlMode.LowDelayVBR => ReplayerStrings.RateControlLowDelayVBRTooltip,
+            ReplayerRateControlMode.GlobalVBR => ReplayerStrings.RateControlGlobalVBRTooltip,
+            ReplayerRateControlMode.GlobalLowDelayVBR => ReplayerStrings.RateControlGlobalLowDelayVBRTooltip,
+            _ => default
+        };
+
+        private partial class TooltipFormDropdown<T> : FormDropdown<T>
+        {
+            private const float header_menu_spacing = 5;
+
+            public Func<T, LocalisableString>? ItemTooltipText { get; init; }
+
+            protected override DropdownMenu CreateMenu() => new TooltipFormDropdownMenu(this)
+            {
+                MaxHeight = MaxHeight
+            };
+
+            private partial class TooltipFormDropdownMenu : OsuDropdownMenu
+            {
+                // Dropdown<T>'s base constructor invokes CreateMenu() before object initializers run,
+                // so read owner.ItemTooltipText lazily on the menu items rather than copying it here.
+                private readonly TooltipFormDropdown<T> owner;
+
+                public TooltipFormDropdownMenu(TooltipFormDropdown<T> owner)
+                {
+                    this.owner = owner;
+                }
+
+                [BackgroundDependencyLoader]
+                private void load(OverlayColourProvider colourProvider)
+                {
+                    ItemsContainer.Padding = new MarginPadding(9);
+
+                    MaskingContainer.BorderThickness = FormControlBackground.BORDER_THICKNESS;
+                    MaskingContainer.CornerExponent = FormControlBackground.CORNER_EXPONENT;
+                    MaskingContainer.BorderColour = colourProvider.Highlight1;
+                }
+
+                protected override DrawableDropdownMenuItem CreateDrawableDropdownMenuItem(MenuItem item)
+                    => new TooltipDrawableDropdownMenuItem(item, owner)
+                    {
+                        BackgroundColourHover = HoverColour,
+                        BackgroundColourSelected = SelectionColour
+                    };
+
+                protected override void AnimateOpen()
+                {
+                    base.AnimateOpen();
+
+                    this.TransformTo(nameof(Margin), new MarginPadding
+                    {
+                        Top = header_menu_spacing,
+                    }, 300, Easing.OutQuint);
+                }
+
+                protected override void AnimateClose()
+                {
+                    base.AnimateClose();
+                    this.TransformTo(nameof(Margin), new MarginPadding(), 300, Easing.OutQuint);
+                }
+
+                private partial class TooltipDrawableDropdownMenuItem : DrawableOsuDropdownMenuItem, IHasTooltip
+                {
+                    private readonly TooltipFormDropdown<T> owner;
+                    private readonly bool hasValue;
+                    private readonly T? value;
+
+                    public LocalisableString TooltipText =>
+                        hasValue && owner.ItemTooltipText != null ? owner.ItemTooltipText(value!) : default;
+
+                    public TooltipDrawableDropdownMenuItem(MenuItem item, TooltipFormDropdown<T> owner)
+                        : base(item)
+                    {
+                        this.owner = owner;
+
+                        if (item is DropdownMenuItem<T> typed)
+                        {
+                            hasValue = true;
+                            value = typed.Value;
+                        }
+                    }
+                }
+            }
+        }
+
+        private void updateEstimatedFileSize()
+        {
+            if (estimatedFileSizeText == null)
+                return;
+
+            bool isAdvanced = videoSettingsModeBindable?.Value == ReplayerVideoSettingsMode.Advanced;
+            var rcMode = isAdvanced
+                ? rateControlBindable?.Value ?? ReplayerRateControlMode.CBR
+                : ReplayerRateControlMode.CBR;
+
+            if (rcMode == ReplayerRateControlMode.Quality)
+            {
+                string unknown = localisation != null
+                    ? localisation.GetLocalisedString(ReplayerStrings.EstimatedFileSizeUnknown)
+                    : ReplayerStrings.EstimatedFileSizeUnknown.ToString();
+                estimatedFileSizeText.Text = ReplayerStrings.EstimatedFileSize(unknown);
+                estimatedFileSizeText.Colour = colourProvider.Content2;
+                return;
+            }
+
+            double durationSec = estimateRenderDurationSeconds();
+
+            if (durationSec <= 0)
+            {
+                string unknown = localisation != null
+                    ? localisation.GetLocalisedString(ReplayerStrings.EstimatedFileSizeUnknown)
+                    : ReplayerStrings.EstimatedFileSizeUnknown.ToString();
+                estimatedFileSizeText.Text = ReplayerStrings.EstimatedFileSize(unknown);
+                estimatedFileSizeText.Colour = colourProvider.Content2;
+                return;
+            }
+
+            double videoBps = VideoEncoderOptions.TryParseBitrate(bitrateBindable?.Value, out int parsedVideoBps)
+                ? parsedVideoBps
+                : VideoEncoderOptions.ParseBitrateOrDefault(lastValidBitrate, VideoEncoderOptions.DEFAULT_BITRATE_BPS);
+
+            double audioBps = videoOnlyBindable?.Value == true
+                ? 0
+                : (audioBitrateBindable?.Value ?? 320) * 1000.0;
+
+            double totalBytes = (videoBps + audioBps) * durationSec / 8.0;
+            estimatedFileSizeText.Text = ReplayerStrings.EstimatedFileSize($"~{formatFileSize(totalBytes)}");
+            estimatedFileSizeText.Colour = colourProvider.Content1;
+        }
+
+        private double estimateRenderDurationSeconds()
+        {
+            if (score == null || workingBeatmap == null)
+                return 0;
+
+            double lengthMs = workingBeatmap.BeatmapInfo.Length > 0
+                ? workingBeatmap.BeatmapInfo.Length
+                : score.ScoreInfo.BeatmapInfo?.Length ?? 0;
+
+            bool skipIntro = skipIntroBindable?.Value ?? false;
+
+            if (!skipIntro && workingBeatmap.BeatmapLoaded && workingBeatmap.Beatmap.HitObjects.Count > 0)
+            {
+                double lastEnd = workingBeatmap.Beatmap.GetLastObjectTime();
+                if (lastEnd > lengthMs)
+                    lengthMs = lastEnd;
+            }
+
+            double playbackRate = ReplayRenderPipeline.CalculatePlaybackRate(score.ScoreInfo);
+            if (playbackRate <= 0 || double.IsNaN(playbackRate) || double.IsInfinity(playbackRate))
+                playbackRate = 1.0;
+
+            double durationSec = Math.Max(0, lengthMs / 1000.0 / playbackRate);
+
+            if (recordResultsBindable?.Value == true)
+                durationSec += resultsDurationBindable?.Value ?? 5;
+
+            return durationSec;
+        }
+
+        private static string formatFileSize(double bytes)
+        {
+            const double kb = 1024.0;
+            const double mb = kb * 1024.0;
+            const double gb = mb * 1024.0;
+
+            if (bytes >= gb)
+                return $"{bytes / gb:0.00} GB";
+            if (bytes >= mb)
+                return $"{bytes / mb:0.0} MB";
+            return $"{Math.Max(0, bytes / kb):0.0} KB";
+        }
+
+        private void validateBitrateInput(Bindable<string> target, ref string lastValid)
+        {
+            if (VideoEncoderOptions.TryParseBitrate(target.Value, out _))
+            {
+                lastValid = target.Value.Trim();
+                validationWarningMessage = null;
+            }
+            else
+            {
+                string reverted = lastValid;
+                target.Value = reverted;
+                validationWarningMessage = ReplayerStrings.BitrateInvalidWarning(reverted);
+            }
+
+            updateCapabilityNotice();
+        }
+
+        private void updateVideoVisibility()
+        {
+            bool isAdvanced = videoSettingsModeBindable?.Value == ReplayerVideoSettingsMode.Advanced;
+            var rcMode = rateControlBindable?.Value ?? ReplayerRateControlMode.CBR;
+            bool isNvenc = encoderBindable != null && VideoEncoderOptions.IsNvencEncoder(encoderBindable.Value);
+
+            if (showAdvancedSection != null)
+                showAdvancedSection.Value = isAdvanced;
+
+            if (showQualityRow != null)
+                showQualityRow.Value = isAdvanced && rcMode == ReplayerRateControlMode.Quality;
+
+            if (showBitrateRow != null)
+                showBitrateRow.Value = !isAdvanced || VideoEncoderOptions.UsesTargetBitrate(rcMode);
+
+            if (showMaxBitrateRow != null)
+                showMaxBitrateRow.Value = isAdvanced && VideoEncoderOptions.UsesMaxBitrate(rcMode);
+
+            if (showNvencPresetRow != null)
+                showNvencPresetRow.Value = isAdvanced && isNvenc;
+
+            if (showQualityVsSpeedRow != null)
+                showQualityVsSpeedRow.Value = isAdvanced && !isNvenc;
+        }
+
+        private void refreshProfileItemsForEncoder(ReplayerEncoderType encoderType, EncoderCapabilities? caps)
+        {
+            if (profileDropdown == null || profileBindable == null)
+                return;
+
+            var validForCodec = VideoEncoderOptions.GetValidProfiles(encoderType);
+            IReadOnlyList<ReplayerVideoProfile> items;
+
+            if (caps != null && caps.EncoderType == encoderType && caps.ProbeSucceeded && caps.SupportedProfiles.Count > 0)
+            {
+                var intersected = validForCodec.Where(p => caps.SupportedProfiles.Contains(p)).ToList();
+                items = intersected.Count > 0 ? intersected : [ReplayerVideoProfile.Auto];
+            }
+            else
+            {
+                items = validForCodec;
+            }
+
+            profileDropdown.Items = items;
+
+            if (!items.Contains(profileBindable.Value))
+                profileBindable.Value = ReplayerVideoProfile.Auto;
+        }
+
+        private void probeEncoderCapabilities(ReplayerEncoderType encoderType)
+        {
+            var cached = HardwareEncoderDetector.TryGetCachedCapabilities(encoderType);
+
+            if (cached != null)
+            {
+                applyCapabilities(cached);
+                return;
+            }
+
+            int gen = ++probeGeneration;
+            isProbingCapabilities = true;
+            currentCapabilities = null;
+            updateCapabilityNotice();
+
+            Task.Run(() => HardwareEncoderDetector.GetEncoderCapabilities(encoderType)).ContinueWith(t =>
+            {
+                Schedule(() =>
+                {
+                    if (IsDisposed || gen != probeGeneration)
+                        return;
+
+                    isProbingCapabilities = false;
+
+                    if (t.IsCompletedSuccessfully)
+                        applyCapabilities(t.Result);
+                    else
+                        updateCapabilityNotice();
+                });
+            }, TaskScheduler.Default);
+        }
+
+        private void applyCapabilities(EncoderCapabilities caps)
+        {
+            if (encoderBindable == null || caps.EncoderType != encoderBindable.Value)
+                return;
+
+            currentCapabilities = caps;
+            isProbingCapabilities = false;
+
+            if (rateControlDropdown != null && rateControlBindable != null)
+            {
+                var rcItems = caps.SupportedRateControlModes.Count > 0
+                    ? caps.SupportedRateControlModes
+                    : Enum.GetValues<ReplayerRateControlMode>();
+
+                rateControlDropdown.Items = rcItems;
+
+                if (!rcItems.Contains(rateControlBindable.Value))
+                {
+                    rateControlBindable.Value = rcItems.Contains(ReplayerRateControlMode.CBR)
+                        ? ReplayerRateControlMode.CBR
+                        : rcItems[0];
+                }
+            }
+
+            refreshProfileItemsForEncoder(caps.EncoderType, caps);
+
+            if (caps.ProbeSucceeded)
+            {
+                if (maxBitrateBindable != null)
+                    maxBitrateBindable.Disabled = !caps.SupportsMaxBitrate;
+
+                if (qualityVsSpeedBindable != null)
+                    qualityVsSpeedBindable.Disabled = !caps.SupportsQualityVsSpeed;
+
+                if (gopSecondsBindable != null)
+                    gopSecondsBindable.Disabled = !caps.SupportsGopSize;
+
+                if (tuningBindable != null)
+                    tuningBindable.Disabled = !caps.SupportsLowLatencyMode && !caps.SupportsRealTimeMode;
+            }
+            else
+            {
+                if (maxBitrateBindable != null)
+                    maxBitrateBindable.Disabled = false;
+
+                if (qualityVsSpeedBindable != null)
+                    qualityVsSpeedBindable.Disabled = false;
+
+                if (gopSecondsBindable != null)
+                    gopSecondsBindable.Disabled = false;
+
+                if (tuningBindable != null)
+                    tuningBindable.Disabled = false;
+            }
+
+            updateVideoVisibility();
+            updateCapabilityNotice();
+        }
+
+        private void updateCapabilityNotice()
+        {
+            if (capabilityNoticeFlow == null || showCapabilityNotice == null)
+                return;
+
+            bool isAdvanced = videoSettingsModeBindable?.Value == ReplayerVideoSettingsMode.Advanced;
+
+            if (!isAdvanced)
+            {
+                showCapabilityNotice.Value = false;
+                return;
+            }
+
+            capabilityNoticeFlow.Clear();
+
+            if (validationWarningMessage.HasValue)
+            {
+                capabilityNoticeFlow.AddText(validationWarningMessage.Value, t => t.Colour = colours.Orange1);
+                showCapabilityNotice.Value = true;
+                return;
+            }
+
+            if (isProbingCapabilities)
+            {
+                capabilityNoticeFlow.AddText(ReplayerStrings.ProbingEncoderCapabilities, t => t.Colour = colourProvider.Content2);
+                showCapabilityNotice.Value = true;
+                return;
+            }
+
+            if (currentCapabilities == null)
+            {
+                showCapabilityNotice.Value = false;
+                return;
+            }
+
+            if (!currentCapabilities.ProbeSucceeded)
+            {
+                capabilityNoticeFlow.AddText(ReplayerStrings.CapabilityProbeFallbackNotice, t => t.Colour = colours.YellowLight);
+                showCapabilityNotice.Value = true;
+                return;
+            }
+
+            if (currentCapabilities.Notes.Count == 0)
+            {
+                showCapabilityNotice.Value = false;
+                return;
+            }
+
+            var unsupportedNames = new List<string>();
+
+            foreach (string note in currentCapabilities.Notes)
+            {
+                LocalisableString label = note switch
+                {
+                    "no_codec_api" => ReplayerStrings.CapabilityCodecApi,
+                    "rate_control_unenumerated" => ReplayerStrings.CapabilityRateControlUnenumerated,
+                    "no_quality_qp" => ReplayerStrings.CapabilityQualityQp,
+                    "no_max_bitrate" => ReplayerStrings.CapabilityMaxBitrate,
+                    "no_qvs" => ReplayerStrings.CapabilityQualityVsSpeed,
+                    "no_gop" => ReplayerStrings.CapabilityGop,
+                    "no_tuning" => ReplayerStrings.CapabilityTuning,
+                    _ => note
+                };
+
+                string text = localisation != null ? localisation.GetLocalisedString(label) : label.ToString();
+                if (!string.IsNullOrEmpty(text))
+                    unsupportedNames.Add(text);
+            }
+
+            if (unsupportedNames.Count == 0)
+            {
+                showCapabilityNotice.Value = false;
+                return;
+            }
+
+            capabilityNoticeFlow.AddText(
+                ReplayerStrings.UnsupportedCapabilitiesNotice(string.Join(", ", unsupportedNames)),
+                t => t.Colour = colours.YellowLight);
+            showCapabilityNotice.Value = true;
+        }
+
         private void startRender()
         {
             if (renderSession != null || score == null || workingBeatmap == null)
@@ -1027,6 +1715,48 @@ namespace osu.Game.Rulesets.Replayer.UI
             var options = ReplayRenderPipeline.PrepareOptions(score, workingBeatmap, Dependencies, notificationOverlay, extractAudio: false);
             if (options == null)
                 return;
+
+            if (framerateBindable != null)
+                options.FPS = framerateBindable.Value;
+
+            if (encoderBindable != null)
+                options.EncoderType = encoderBindable.Value;
+
+            if (videoSettingsModeBindable != null)
+                options.VideoSettingsMode = videoSettingsModeBindable.Value;
+
+            if (rateControlBindable != null)
+                options.RateControlMode = rateControlBindable.Value;
+
+            if (crfBindable != null)
+                options.CRF = crfBindable.Value;
+
+            if (bitrateBindable != null)
+            {
+                validateBitrateInput(bitrateBindable, ref lastValidBitrate);
+                options.BitrateBps = VideoEncoderOptions.ParseBitrateOrDefault(bitrateBindable.Value, VideoEncoderOptions.DEFAULT_BITRATE_BPS);
+            }
+
+            if (maxBitrateBindable != null)
+            {
+                validateBitrateInput(maxBitrateBindable, ref lastValidMaxBitrate);
+                options.MaxBitrateBps = VideoEncoderOptions.ParseBitrateOrDefault(maxBitrateBindable.Value, VideoEncoderOptions.DEFAULT_MAX_BITRATE_BPS);
+            }
+
+            if (profileBindable != null)
+                options.Profile = profileBindable.Value;
+
+            if (nvencPresetBindable != null)
+                options.NvencPreset = nvencPresetBindable.Value;
+
+            if (qualityVsSpeedBindable != null)
+                options.QualityVsSpeed = qualityVsSpeedBindable.Value;
+
+            if (tuningBindable != null)
+                options.Tuning = tuningBindable.Value;
+
+            if (gopSecondsBindable != null)
+                options.GopSeconds = gopSecondsBindable.Value;
 
             if (videoOnlyBindable != null)
                 options.VideoOnly = videoOnlyBindable.Value;

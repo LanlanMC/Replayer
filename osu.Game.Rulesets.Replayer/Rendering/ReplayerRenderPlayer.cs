@@ -421,8 +421,8 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                     // Build prioritized fallback candidate codecs
                     var candidates = new List<(string Name, Guid Guid, AVCodecID CodecId)>();
 
-                    bool requestedAv1 = options.EncoderType is ReplayerEncoderType.NvencAv1 or ReplayerEncoderType.AmfAv1 or ReplayerEncoderType.QsvAv1;
-                    bool requestedHevc = options.EncoderType is ReplayerEncoderType.NvencHevc or ReplayerEncoderType.AmfHevc or ReplayerEncoderType.QsvHevc;
+                    bool requestedAv1 = VideoEncoderOptions.IsAv1Encoder(options.EncoderType);
+                    bool requestedHevc = VideoEncoderOptions.IsHevcEncoder(options.EncoderType);
 
                     if (requestedAv1)
                     {
@@ -444,13 +444,7 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                     FFmpegMp4Writer? createdWriter = null;
                     string? fallbackWarning = null;
 
-                    string? preferredVendor = options.EncoderType switch
-                    {
-                        ReplayerEncoderType.AmfH264 or ReplayerEncoderType.AmfHevc or ReplayerEncoderType.AmfAv1 => "AMD",
-                        ReplayerEncoderType.NvencH264 or ReplayerEncoderType.NvencHevc or ReplayerEncoderType.NvencAv1 => "NVIDIA",
-                        ReplayerEncoderType.QsvH264 or ReplayerEncoderType.QsvHevc or ReplayerEncoderType.QsvAv1 => "INTEL",
-                        _ => null
-                    };
+                    string? preferredVendor = VideoEncoderOptions.GetPreferredVendor(options.EncoderType);
 
                     for (int i = 0; i < candidates.Count; i++)
                     {
@@ -470,7 +464,7 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                                     (uint)desc.Width,
                                     (uint)desc.Height,
                                     fps,
-                                    options.CRF,
+                                    options,
                                     candidate.Guid,
                                     (naluSpan, frameIdx, isKey) =>
                                     {
@@ -499,7 +493,7 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                                         (uint)desc.Width,
                                         (uint)desc.Height,
                                         fps,
-                                        options.CRF,
+                                        options,
                                         desc.Format,
                                         (naluSpan, frameIdx, isKey) =>
                                         {

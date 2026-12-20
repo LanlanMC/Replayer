@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.InteropServices;
 using osu.Framework.Logging;
+using osu.Game.Rulesets.Replayer.Configuration;
 using osu.Game.Rulesets.Replayer.Encoder.Mft;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
@@ -56,7 +57,7 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Nvenc
             uint width,
             uint height,
             int fps,
-            int crf,
+            VideoEncoderOptions options,
             Format dxgiFormat,
             Action<ReadOnlySpan<byte>, long, bool> onPacketEncoded,
             Guid? codecGuid = null)
@@ -68,10 +69,10 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Nvenc
             this.fps = fps;
             OnPacketEncoded = onPacketEncoded;
 
-            initialize(crf, dxgiFormat, codecGuid ?? NvencNative.NV_ENC_CODEC_H264_GUID);
+            initialize(options, dxgiFormat, codecGuid ?? NvencNative.NV_ENC_CODEC_H264_GUID);
         }
 
-        private void initialize(int crf, Format dxgiFormat, Guid encodeGuid)
+        private void initialize(VideoEncoderOptions options, Format dxgiFormat, Guid encodeGuid)
         {
             funcs = new NvencNative.NV_ENCODE_API_FUNCTION_LIST
             {
@@ -104,6 +105,8 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Nvenc
                 if (res != NvencNative.NV_ENC_SUCCESS || presetCount == 0)
                     throw new InvalidOperationException($"Failed to get NVENC presets: {res}");
 
+                var requestedPreset = options.EffectiveNvencPreset;
+                Guid desiredPresetGuid = mapPresetGuid(requestedPreset);
                 Guid chosenPreset = NvencNative.NV_ENC_PRESET_P4_GUID;
 
                 IntPtr pGuids = Marshal.AllocHGlobal((int)presetCount * 16);
@@ -114,10 +117,28 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Nvenc
                     if (res != NvencNative.NV_ENC_SUCCESS)
                         throw new InvalidOperationException($"nvEncGetEncodePresetGUIDs failed: {res}, {getLastErrorString()}");
 
-                    if (presetCount > 3)
+                    bool foundDesired = false;
+
+                    for (uint i = 0; i < presetCount; i++)
                     {
-                        // Preset P4 is usually index 3
+                        Guid g = Marshal.PtrToStructure<Guid>(pGuids + (int)(i * 16));
+
+                        if (g == desiredPresetGuid)
+                        {
+                            chosenPreset = g;
+                            foundDesired = true;
+                            break;
+                        }
+                    }
+
+                    if (!foundDesired && presetCount > 3)
+                    {
+                        // Fallback to Preset P4 (usually index 3)
                         chosenPreset = Marshal.PtrToStructure<Guid>(pGuids + 3 * 16);
+                    }
+                    else if (!foundDesired && presetCount > 0)
+                    {
+                        chosenPreset = Marshal.PtrToStructure<Guid>(pGuids);
                     }
                 }
                 finally
@@ -125,7 +146,13 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Nvenc
                     Marshal.FreeHGlobal(pGuids);
                 }
 
-                const uint tuning_info = NvencNative.NV_ENC_TUNING_INFO_HIGH_QUALITY;
+                var tuning = options.EffectiveTuning;
+                uint tuningInfo = tuning switch
+                {
+                    ReplayerVideoTuning.LowLatency => NvencNative.NV_ENC_TUNING_INFO_LOW_LATENCY,
+                    ReplayerVideoTuning.UltraLowLatency => NvencNative.NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+                    _ => NvencNative.NV_ENC_TUNING_INFO_HIGH_QUALITY
+                };
 
                 var presetConfig = new NvencNative.NV_ENC_PRESET_CONFIG
                 {
@@ -133,17 +160,69 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Nvenc
                 };
                 presetConfig.presetCfg.version = NvencNative.NVENCAPI_STRUCT_VERSION(9) | (1u << 31);
 
-                res = getPresetConfigEx(encoder, ref targetGuid, ref chosenPreset, tuning_info, ref presetConfig);
+                res = getPresetConfigEx(encoder, ref targetGuid, ref chosenPreset, tuningInfo, ref presetConfig);
                 if (res != NvencNative.NV_ENC_SUCCESS)
                     throw new InvalidOperationException($"nvEncGetEncodePresetConfigEx failed: {res}, {getLastErrorString()}");
 
                 var encodeConfig = presetConfig.presetCfg;
-                encodeConfig.rcParams.rateControlMode = NvencNative.NV_ENC_PARAMS_RC_CONSTQP;
-                uint qp = (uint)Math.Clamp(crf, 0, 51);
-                encodeConfig.rcParams.constQP[0] = qp; // I
-                encodeConfig.rcParams.constQP[1] = qp; // P
-                encodeConfig.rcParams.constQP[2] = qp; // B
-                encodeConfig.gopLength = (uint)(fps * 2);
+
+                // Profile
+                var profile = options.EffectiveProfile;
+                encodeConfig.profileGUID = mapProfileGuid(targetGuid, profile);
+
+                // Rate control
+                var rcMode = options.EffectiveRateControlMode;
+                int crf = Math.Clamp(options.CRF, 0, 51);
+                uint targetBitrate = (uint)Math.Clamp(options.BitrateBps, VideoEncoderOptions.MIN_BITRATE_BPS, VideoEncoderOptions.MAX_BITRATE_BPS);
+                uint maxBitrate = (uint)Math.Max(targetBitrate, Math.Clamp(options.MaxBitrateBps, VideoEncoderOptions.MIN_BITRATE_BPS, VideoEncoderOptions.MAX_BITRATE_BPS));
+
+                switch (rcMode)
+                {
+                    case ReplayerRateControlMode.CBR:
+                        encodeConfig.rcParams.rateControlMode = NvencNative.NV_ENC_PARAMS_RC_CBR;
+                        encodeConfig.rcParams.averageBitRate = targetBitrate;
+                        encodeConfig.rcParams.maxBitRate = targetBitrate;
+                        encodeConfig.rcParams.vbvBufferSize = targetBitrate;
+                        encodeConfig.rcParams.vbvInitialDelay = targetBitrate / 2;
+                        break;
+
+                    case ReplayerRateControlMode.PeakConstrainedVBR:
+                        encodeConfig.rcParams.rateControlMode = NvencNative.NV_ENC_PARAMS_RC_VBR;
+                        encodeConfig.rcParams.averageBitRate = targetBitrate;
+                        encodeConfig.rcParams.maxBitRate = maxBitrate;
+                        encodeConfig.rcParams.vbvBufferSize = maxBitrate;
+                        encodeConfig.rcParams.vbvInitialDelay = maxBitrate / 2;
+                        break;
+
+                    case ReplayerRateControlMode.LowDelayVBR:
+                    case ReplayerRateControlMode.GlobalLowDelayVBR:
+                        encodeConfig.rcParams.rateControlMode = NvencNative.NV_ENC_PARAMS_RC_VBR;
+                        encodeConfig.rcParams.averageBitRate = targetBitrate;
+                        encodeConfig.rcParams.maxBitRate = maxBitrate;
+                        encodeConfig.rcParams.vbvBufferSize = (uint)Math.Max((ulong)targetBitrate * 2 / (ulong)Math.Max(1, fps), 65_536);
+                        encodeConfig.rcParams.vbvInitialDelay = encodeConfig.rcParams.vbvBufferSize;
+                        break;
+
+                    case ReplayerRateControlMode.UnconstrainedVBR:
+                    case ReplayerRateControlMode.GlobalVBR:
+                        encodeConfig.rcParams.rateControlMode = NvencNative.NV_ENC_PARAMS_RC_VBR;
+                        encodeConfig.rcParams.averageBitRate = targetBitrate;
+                        encodeConfig.rcParams.maxBitRate = 0;
+                        encodeConfig.rcParams.vbvBufferSize = 0;
+                        encodeConfig.rcParams.vbvInitialDelay = 0;
+                        break;
+
+                    case ReplayerRateControlMode.Quality:
+                    default:
+                        encodeConfig.rcParams.rateControlMode = NvencNative.NV_ENC_PARAMS_RC_CONSTQP;
+                        uint qp = (uint)crf;
+                        encodeConfig.rcParams.constQP[0] = qp; // I
+                        encodeConfig.rcParams.constQP[1] = qp; // P
+                        encodeConfig.rcParams.constQP[2] = qp; // B
+                        break;
+                }
+
+                encodeConfig.gopLength = options.EffectiveGopFrames;
                 encodeConfig.frameIntervalP = 1; // Low latency: IPPP GOP without B-frame reordering delay
 
                 // Configure codec specific settings in encodeCodecConfig
@@ -199,7 +278,7 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Nvenc
                         frameRateNum = (uint)fps,
                         frameRateDen = 1,
                         enablePTD = 1,
-                        tuningInfo = tuning_info,
+                        tuningInfo = tuningInfo,
                         encodeConfig = pEncodeConfig
                     };
 
@@ -295,7 +374,9 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Nvenc
                     bitstreamBuffers[i] = createBitstream.bitstreamBuffer;
                 }
 
-                Logger.Log($"Replayer NVENC: Session initialized ({width}x{height} @ {fps}fps, CRF={crf}, format=0x{nvencBufferFormat:X})",
+                Logger.Log(
+                    $"Replayer NVENC: Session initialized ({width}x{height} @ {fps}fps, Mode={options.VideoSettingsMode}, RC={rcMode}, " +
+                    $"Bitrate={targetBitrate}, MaxBitrate={maxBitrate}, CRF={crf}, Profile={profile}, Preset={requestedPreset}, Tuning={tuning}, GOP={encodeConfig.gopLength}, format=0x{nvencBufferFormat:X})",
                     LoggingTarget.Runtime, LogLevel.Debug);
             }
             catch
@@ -303,6 +384,43 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Nvenc
                 releaseResources(true);
                 throw;
             }
+        }
+
+        private static Guid mapPresetGuid(ReplayerNvencPreset preset) => preset switch
+        {
+            ReplayerNvencPreset.P1 => NvencNative.NV_ENC_PRESET_P1_GUID,
+            ReplayerNvencPreset.P2 => NvencNative.NV_ENC_PRESET_P2_GUID,
+            ReplayerNvencPreset.P3 => NvencNative.NV_ENC_PRESET_P3_GUID,
+            ReplayerNvencPreset.P4 => NvencNative.NV_ENC_PRESET_P4_GUID,
+            ReplayerNvencPreset.P5 => NvencNative.NV_ENC_PRESET_P5_GUID,
+            ReplayerNvencPreset.P6 => NvencNative.NV_ENC_PRESET_P6_GUID,
+            ReplayerNvencPreset.P7 => NvencNative.NV_ENC_PRESET_P7_GUID,
+            _ => NvencNative.NV_ENC_PRESET_P4_GUID
+        };
+
+        private static Guid mapProfileGuid(Guid codecGuid, ReplayerVideoProfile profile)
+        {
+            if (profile == ReplayerVideoProfile.Auto)
+                return NvencNative.NV_ENC_CODEC_PROFILE_AUTOSELECT_GUID;
+
+            if (codecGuid == NvencNative.NV_ENC_CODEC_H264_GUID)
+            {
+                return profile switch
+                {
+                    ReplayerVideoProfile.Baseline => NvencNative.NV_ENC_H264_PROFILE_BASELINE_GUID,
+                    ReplayerVideoProfile.Main => NvencNative.NV_ENC_H264_PROFILE_MAIN_GUID,
+                    ReplayerVideoProfile.High => NvencNative.NV_ENC_H264_PROFILE_HIGH_GUID,
+                    _ => NvencNative.NV_ENC_CODEC_PROFILE_AUTOSELECT_GUID
+                };
+            }
+
+            if (codecGuid == NvencNative.NV_ENC_CODEC_HEVC_GUID)
+                return profile == ReplayerVideoProfile.Main ? NvencNative.NV_ENC_HEVC_PROFILE_MAIN_GUID : NvencNative.NV_ENC_CODEC_PROFILE_AUTOSELECT_GUID;
+
+            if (codecGuid == NvencNative.NV_ENC_CODEC_AV1_GUID)
+                return profile == ReplayerVideoProfile.Main ? NvencNative.NV_ENC_AV1_PROFILE_MAIN_GUID : NvencNative.NV_ENC_CODEC_PROFILE_AUTOSELECT_GUID;
+
+            return NvencNative.NV_ENC_CODEC_PROFILE_AUTOSELECT_GUID;
         }
 
         private void bindDelegates()

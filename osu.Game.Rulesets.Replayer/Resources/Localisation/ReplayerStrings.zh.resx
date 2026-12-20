@@ -26,13 +26,13 @@
     <value>玩家: {0}   |   评级: {1}   |   准确率: {2}   |   模组: {3}</value>
   </data>
     <data name="target_framerate" xml:space="preserve">
-    <value>目标帧率 (FPS)</value>
+    <value>目标帧率</value>
   </data>
     <data name="video_encoder" xml:space="preserve">
     <value>视频编码器</value>
   </data>
     <data name="video_quality" xml:space="preserve">
-    <value>视频画质 (CRF: 18 高, 23 标准)</value>
+    <value>视频画质 (18 高, 23 标准)</value>
   </data>
     <data name="fast_mode" xml:space="preserve">
     <value>快速模式 (复用谱面音轨，不录制打击音)</value>
@@ -41,13 +41,13 @@
     <value>未能提取谱面音轨，已回退至完整音频录制模式。</value>
   </data>
     <data name="dynamic_rate_fast_mode_warning" xml:space="preserve">
-    <value>检测到动态变速模组 (Wind Up / Wind Down / Adaptive Speed)，快速模式无法使用固定倍速合流，已自动切换为完整音频录制模式。</value>
+    <value>检测到动态变速模组，快速模式无法使用固定倍速合流，已自动切换为完整音频录制模式。</value>
   </data>
     <data name="video_only" xml:space="preserve">
     <value>仅输出视频 (无音频)</value>
   </data>
     <data name="audio_bitrate" xml:space="preserve">
-    <value>音频比特率 (kbps)</value>
+    <value>音频比特率</value>
   </data>
     <data name="output_directory" xml:space="preserve">
     <value>输出目录</value>
@@ -62,7 +62,7 @@
     <value>FFmpeg 可执行文件路径 (留空自动检测)</value>
   </data>
     <data name="show_hud" xml:space="preserve">
-    <value>显示游戏内界面 (HUD)</value>
+    <value>显示游戏内界面</value>
   </data>
     <data name="record_results_screen" xml:space="preserve">
     <value>录制结算画面</value>
@@ -153,5 +153,164 @@
   </data>
     <data name="start_render" xml:space="preserve">
     <value>开始渲染</value>
+  </data>
+    <data name="video_settings_mode" xml:space="preserve">
+    <value>设置模式</value>
+  </data>
+    <data name="video_settings_mode_basic" xml:space="preserve">
+    <value>基础</value>
+  </data>
+    <data name="video_settings_mode_advanced" xml:space="preserve">
+    <value>高级</value>
+  </data>
+    <data name="rate_control" xml:space="preserve">
+    <value>码率控制</value>
+  </data>
+    <data name="rate_control_cbr" xml:space="preserve">
+    <value>恒定码率</value>
+  </data>
+    <data name="rate_control_peak_vbr" xml:space="preserve">
+    <value>峰值受限动态码率</value>
+  </data>
+    <data name="rate_control_unconstrained_vbr" xml:space="preserve">
+    <value>无限制动态码率</value>
+  </data>
+    <data name="rate_control_quality" xml:space="preserve">
+    <value>恒定画质</value>
+  </data>
+    <data name="rate_control_low_delay_vbr" xml:space="preserve">
+    <value>低延迟动态码率</value>
+  </data>
+    <data name="rate_control_global_vbr" xml:space="preserve">
+    <value>全局动态码率</value>
+  </data>
+    <data name="rate_control_global_low_delay_vbr" xml:space="preserve">
+    <value>全局低延迟动态码率</value>
+  </data>
+    <data name="rate_control_cbr_tooltip" xml:space="preserve">
+    <value>全程维持固定码率，文件体积完全可控；但在复杂背景板或密集物件画面中容易出现画质下降。</value>
+  </data>
+    <data name="rate_control_peak_vbr_tooltip" xml:space="preserve">
+    <value>按画面复杂度动态分配码率，并限制峰值不超过最大码率；兼顾画质与体积控制，适合上传到视频网站。</value>
+  </data>
+    <data name="rate_control_unconstrained_vbr_tooltip" xml:space="preserve">
+    <value>根据画面复杂度自由分配码率，仅以目标码率为平均参考、不设峰值上限；画质波动更小，但极端场景体积可能偏大。</value>
+  </data>
+    <data name="rate_control_quality_tooltip" xml:space="preserve">
+    <value>以固定质量编码，码率随画面需求自动增减；通常最省心且画质稳定，但最终文件大小无法预先估计。</value>
+  </data>
+    <data name="rate_control_low_delay_vbr_tooltip" xml:space="preserve">
+    <value>采用更小的编码缓冲来降低延迟，并限制峰值码率；离线回放渲染通常不需要此模式，画质一般略逊于峰值受限动态码率。</value>
+  </data>
+    <data name="rate_control_global_vbr_tooltip" xml:space="preserve">
+    <value>在更大时间范围内统筹分配动态码率，适合整段视频的整体码率均衡；具体行为取决于显卡驱动支持。</value>
+  </data>
+    <data name="rate_control_global_low_delay_vbr_tooltip" xml:space="preserve">
+    <value>在全局动态码率的基础上使用更小的编码缓冲并限制峰值；仅在特定低延迟需求且驱动支持时才有意义。</value>
+  </data>
+    <data name="estimated_file_size" xml:space="preserve">
+    <value>预计大小: {0}</value>
+  </data>
+    <data name="estimated_file_size_unknown" xml:space="preserve">
+    <value>无法估计</value>
+  </data>
+    <data name="video_bitrate" xml:space="preserve">
+    <value>目标码率 (例如 10M, 15000k)</value>
+  </data>
+    <data name="video_max_bitrate" xml:space="preserve">
+    <value>最大码率 (例如 20M, 25000k)</value>
+  </data>
+    <data name="bitrate_placeholder" xml:space="preserve">
+    <value>例如 10M / 15000k / 10000000</value>
+  </data>
+    <data name="bitrate_invalid_warning" xml:space="preserve">
+    <value>码率格式无效 (支持 100k - 500M，例如 10M 或 15000k)，已恢复为 {0}。</value>
+  </data>
+    <data name="video_profile" xml:space="preserve">
+    <value>编码规格</value>
+  </data>
+    <data name="profile_auto" xml:space="preserve">
+    <value>自动</value>
+  </data>
+    <data name="profile_baseline" xml:space="preserve">
+    <value>基线</value>
+  </data>
+    <data name="profile_main" xml:space="preserve">
+    <value>主规格</value>
+  </data>
+    <data name="profile_high" xml:space="preserve">
+    <value>高规格</value>
+  </data>
+    <data name="video_preset" xml:space="preserve">
+    <value>编码预设</value>
+  </data>
+    <data name="preset_p1" xml:space="preserve">
+    <value>P1 (最快)</value>
+  </data>
+    <data name="preset_p2" xml:space="preserve">
+    <value>P2 (更快)</value>
+  </data>
+    <data name="preset_p3" xml:space="preserve">
+    <value>P3 (快)</value>
+  </data>
+    <data name="preset_p4" xml:space="preserve">
+    <value>P4 (均衡)</value>
+  </data>
+    <data name="preset_p5" xml:space="preserve">
+    <value>P5 (慢)</value>
+  </data>
+    <data name="preset_p6" xml:space="preserve">
+    <value>P6 (更慢)</value>
+  </data>
+    <data name="preset_p7" xml:space="preserve">
+    <value>P7 (最高质量)</value>
+  </data>
+    <data name="quality_vs_speed" xml:space="preserve">
+    <value>质量与速度权衡 (0 最快, 100 最高质量)</value>
+  </data>
+    <data name="video_tuning" xml:space="preserve">
+    <value>调优模式</value>
+  </data>
+    <data name="tuning_high_quality" xml:space="preserve">
+    <value>高质量</value>
+  </data>
+    <data name="tuning_low_latency" xml:space="preserve">
+    <value>低延迟</value>
+  </data>
+    <data name="tuning_ultra_low_latency" xml:space="preserve">
+    <value>超低延迟</value>
+  </data>
+    <data name="gop_interval" xml:space="preserve">
+    <value>关键帧间隔 (秒)</value>
+  </data>
+    <data name="probing_encoder_capabilities" xml:space="preserve">
+    <value>正在探测当前硬件编码器能力...</value>
+  </data>
+    <data name="unsupported_capabilities_notice" xml:space="preserve">
+    <value>当前硬件编码器未报告支持以下参数：{0}。不支持的选项已自动禁用或过滤。</value>
+  </data>
+    <data name="capability_probe_fallback_notice" xml:space="preserve">
+    <value>未能探测到该编码器的能力，已显示默认选项。</value>
+  </data>
+    <data name="cap_rc_unenumerated" xml:space="preserve">
+    <value>码率模式列表</value>
+  </data>
+    <data name="cap_quality_qp" xml:space="preserve">
+    <value>画质</value>
+  </data>
+    <data name="cap_max_bitrate" xml:space="preserve">
+    <value>最大码率</value>
+  </data>
+    <data name="cap_qvs" xml:space="preserve">
+    <value>预设 / 质量速度权衡</value>
+  </data>
+    <data name="cap_gop" xml:space="preserve">
+    <value>关键帧间隔</value>
+  </data>
+    <data name="cap_tuning" xml:space="preserve">
+    <value>调优模式</value>
+  </data>
+    <data name="cap_codec_api" xml:space="preserve">
+    <value>编码参数接口</value>
   </data>
 </root>
