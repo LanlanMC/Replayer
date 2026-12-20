@@ -1,6 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+using osu.Framework.Logging;
 using osu.Game.Beatmaps;
+using osu.Game.Rulesets.Replayer.Audio;
 using osu.Game.Rulesets.Replayer.Encoder;
 using osu.Game.Scoring;
 
@@ -41,15 +46,86 @@ namespace osu.Game.Rulesets.Replayer.Rendering
         public int GameplayFramesSent { get; set; }
         public double GameplayDurationSeconds => (double)GameplayFramesSent / Math.Max(1, Options.FPS);
 
+        private readonly Lock cleanup_lock = new Lock();
+        private readonly List<Task> pendingCleanupTasks = new List<Task>();
+
+        internal Task? AudioExtractionTask { get; set; }
+        internal Task? AudioSynthesisTask { get; set; }
+
+        internal static string GetTempDirectory()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "osu-replayer");
+            Directory.CreateDirectory(dir);
+            return dir;
+        }
+
         public ReplayRenderSession(Score score, WorkingBeatmap workingBeatmap, VideoEncoderOptions options)
         {
             Score = score;
             WorkingBeatmap = workingBeatmap;
             Options = options;
 
-            TempVideoPath = Path.Combine(Path.GetTempPath(), $"osu_replayer_video_{Guid.NewGuid():N}.mp4");
-            TempAudioPath = Path.Combine(Path.GetTempPath(), $"osu_replayer_audio_{Guid.NewGuid():N}.wav");
-            TempResultsAudioPath = Path.Combine(Path.GetTempPath(), $"osu_replayer_results_audio_{Guid.NewGuid():N}.wav");
+            string tempDir = GetTempDirectory();
+            TempVideoPath = Path.Combine(tempDir, $"osu_replayer_video_{Guid.NewGuid():N}.mp4");
+            TempAudioPath = Path.Combine(tempDir, $"osu_replayer_audio_{Guid.NewGuid():N}.wav");
+            TempResultsAudioPath = Path.Combine(tempDir, $"osu_replayer_results_audio_{Guid.NewGuid():N}.wav");
+        }
+
+        internal void RegisterPendingCleanup(Task cleanupTask)
+        {
+            if (cleanupTask == null)
+                return;
+
+            lock (cleanup_lock)
+                pendingCleanupTasks.Add(cleanupTask);
+        }
+
+        internal async Task WaitPendingCleanupAsync()
+        {
+            Task? extractionTask = AudioExtractionTask;
+            if (extractionTask != null)
+                await awaitSafeAsync(extractionTask, "audio extraction").ConfigureAwait(false);
+
+            Task? synthesisTask = AudioSynthesisTask;
+            if (synthesisTask != null)
+                await awaitSafeAsync(synthesisTask, "audio synthesis").ConfigureAwait(false);
+
+            while (true)
+            {
+                Task[] batch;
+
+                lock (cleanup_lock)
+                {
+                    if (pendingCleanupTasks.Count == 0)
+                        break;
+
+                    batch = pendingCleanupTasks.ToArray();
+                }
+
+                foreach (Task task in batch)
+                    await awaitSafeAsync(task, "pending cleanup").ConfigureAwait(false);
+
+                lock (cleanup_lock)
+                {
+                    foreach (Task task in batch)
+                        pendingCleanupTasks.Remove(task);
+                }
+            }
+        }
+
+        private static async Task awaitSafeAsync(Task task, string label)
+        {
+            try
+            {
+                await task.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(ex, $"Replayer: Background {label} task failed during cleanup.");
+            }
         }
 
         public ReplayerRenderPlayer CreatePlayer()
@@ -76,6 +152,14 @@ namespace osu.Game.Rulesets.Replayer.Rendering
         public void Cleanup()
         {
             CloseDebugLog();
+
+            try
+            {
+                OfflineHitsoundCollector.ClearCache();
+            }
+            catch
+            {
+            }
 
             try
             {

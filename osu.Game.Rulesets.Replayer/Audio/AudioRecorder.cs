@@ -12,6 +12,7 @@ using ManagedBass.Mix;
 using osu.Framework.Audio;
 using osu.Framework.Bindables;
 using osu.Framework.Logging;
+using osu.Game.Rulesets.Replayer.Rendering;
 
 namespace osu.Game.Rulesets.Replayer.Audio
 {
@@ -22,6 +23,12 @@ namespace osu.Game.Rulesets.Replayer.Audio
     public class AudioRecorder : IDisposable
     {
         private const int bits_per_sample = 16;
+        private const int file_buffer_size = 65536;
+        private const int mix_chunk_bytes = 32768;
+        private const int max_queued_chunks = 2048;
+
+        private static readonly ConcurrentDictionary<Type, MemberInfo?> global_mixer_member_cache = new();
+        private static readonly ConcurrentDictionary<Type, PropertyInfo?> mixer_handle_prop_cache = new();
 
         private readonly AudioManager audioManager;
         private readonly ConcurrentQueue<AudioChunk> globalQueue = new();
@@ -30,11 +37,14 @@ namespace osu.Game.Rulesets.Replayer.Audio
         private int channels = 2;
 
         private CancellationTokenSource? cts;
+        private SemaphoreSlim? dataSignal;
+        private int signalPending;
         private FileStream? fileStream;
         private int globalDspHandle;
         private DSPProcedure? globalDspProcedure;
         private int globalMixerHandle;
         private bool isGlobalFloat;
+        private byte[]? globalPcmScratch;
 
         private bool isGlobalMixer;
         private bool isRecording;
@@ -46,8 +56,6 @@ namespace osu.Game.Rulesets.Replayer.Audio
 
         private int silentStreamHandle;
         private StreamProcedure? silentStreamProcedure;
-        private byte[]? silentZeroBuffer;
-        private byte[]? muteZeroBuffer;
         private long totalBytesWritten;
 
         private int trackDspHandle;
@@ -61,7 +69,7 @@ namespace osu.Game.Rulesets.Replayer.Audio
             this.audioManager = audioManager;
             StartCaptureTime = startCaptureTime;
             WavFilePath = customWavPath ??
-                          Path.Combine(Path.GetTempPath(), $"osu_replayer_audio_{Guid.NewGuid():N}.wav");
+                          Path.Combine(ReplayRenderSession.GetTempDirectory(), $"osu_replayer_audio_{Guid.NewGuid():N}.wav");
         }
 
         private int bytesPerSample => channels * (bits_per_sample / 8);
@@ -89,6 +97,8 @@ namespace osu.Game.Rulesets.Replayer.Audio
                 StopAsync().GetAwaiter().GetResult();
                 cts?.Dispose();
                 cts = null;
+                dataSignal?.Dispose();
+                dataSignal = null;
                 clearQueueBuffers();
             }
             else
@@ -129,6 +139,24 @@ namespace osu.Game.Rulesets.Replayer.Audio
             Dispose(false);
         }
 
+        private static MemberInfo? getGlobalMixerMember(Type audioManagerType)
+        {
+            return global_mixer_member_cache.GetOrAdd(audioManagerType, static t =>
+            {
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+                return (MemberInfo?)t.GetProperty("GlobalMixerHandle", flags) ?? t.GetField("GlobalMixerHandle", flags);
+            });
+        }
+
+        private static PropertyInfo? getMixerHandleProperty(Type mixerType)
+        {
+            return mixer_handle_prop_cache.GetOrAdd(mixerType, static t =>
+            {
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+                return t.GetProperty("Handle", flags) ?? t.GetProperty("Handle");
+            });
+        }
+
         public void Start()
         {
             if (isRecording)
@@ -137,12 +165,13 @@ namespace osu.Game.Rulesets.Replayer.Audio
             try
             {
                 // Check for global mixer (used when WASAPI is active)
-                const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
-                var globalMixerProp = audioManager.GetType().GetProperty("GlobalMixerHandle", flags);
-                var globalMixerField = audioManager.GetType().GetField("GlobalMixerHandle", flags);
-                var globalMixerBindable =
-                    (globalMixerProp?.GetValue(audioManager) ?? globalMixerField?.GetValue(audioManager)) as
-                    IBindable<int?>;
+                var globalMixerMember = getGlobalMixerMember(audioManager.GetType());
+                var globalMixerBindable = globalMixerMember switch
+                {
+                    PropertyInfo prop => prop.GetValue(audioManager),
+                    FieldInfo field => field.GetValue(audioManager),
+                    _ => null
+                } as IBindable<int?>;
 
                 if (globalMixerBindable?.Value != null)
                 {
@@ -154,15 +183,19 @@ namespace osu.Game.Rulesets.Replayer.Audio
 
                         if (Bass.ChannelGetInfo(globalMixerHandle, out var info))
                         {
-                            isGlobalFloat = info.Flags.HasFlag(BassFlags.Float);
+                            isGlobalFloat = (info.Flags & BassFlags.Float) != 0;
                             if (info.Frequency > 0)
                                 SampleRate = info.Frequency;
                             if (info.Channels > 0)
                                 channels = info.Channels;
                         }
 
-                        fileStream = new FileStream(WavFilePath, FileMode.Create, FileAccess.Write, FileShare.Read);
+                        fileStream = new FileStream(WavFilePath, FileMode.Create, FileAccess.Write, FileShare.Read, bufferSize: file_buffer_size);
                         writeWavHeader(fileStream);
+
+                        Interlocked.Exchange(ref signalPending, 0);
+                        dataSignal?.Dispose();
+                        dataSignal = new SemaphoreSlim(0, 1);
 
                         cts = new CancellationTokenSource();
                         mixerTask = Task.Run(() => mixingLoop(cts.Token));
@@ -183,8 +216,7 @@ namespace osu.Game.Rulesets.Replayer.Audio
 
                 if (trackMixer != null)
                 {
-                    var prop = trackMixer.GetType().GetProperty("Handle", flags) ??
-                               trackMixer.GetType().GetProperty("Handle");
+                    var prop = getMixerHandleProperty(trackMixer.GetType());
                     trackMixerHandle = (int)(prop?.GetValue(trackMixer) ?? 0);
 
                     if (trackMixerHandle != 0 && Bass.ChannelGetInfo(trackMixerHandle, out var trackInfo))
@@ -198,13 +230,16 @@ namespace osu.Game.Rulesets.Replayer.Audio
 
                 if (sampleMixer != null)
                 {
-                    var prop = sampleMixer.GetType().GetProperty("Handle", flags) ??
-                               sampleMixer.GetType().GetProperty("Handle");
+                    var prop = getMixerHandleProperty(sampleMixer.GetType());
                     sampleMixerHandle = (int)(prop?.GetValue(sampleMixer) ?? 0);
                 }
 
-                fileStream = new FileStream(WavFilePath, FileMode.Create, FileAccess.Write, FileShare.Read);
+                fileStream = new FileStream(WavFilePath, FileMode.Create, FileAccess.Write, FileShare.Read, bufferSize: file_buffer_size);
                 writeWavHeader(fileStream);
+
+                Interlocked.Exchange(ref signalPending, 0);
+                dataSignal?.Dispose();
+                dataSignal = new SemaphoreSlim(0, 1);
 
                 cts = new CancellationTokenSource();
                 mixerTask = Task.Run(() => mixingLoop(cts.Token));
@@ -215,9 +250,7 @@ namespace osu.Game.Rulesets.Replayer.Audio
                     // Add a silent continuous decode stream so SampleMixer never pauses.
                     silentStreamProcedure = (handle, buffer, length, user) =>
                     {
-                        if (silentZeroBuffer == null || silentZeroBuffer.Length < length)
-                            silentZeroBuffer = new byte[length];
-                        Marshal.Copy(silentZeroBuffer, 0, buffer, length);
+                        zeroOutBuffer(buffer, length);
                         return length;
                     };
                     silentStreamHandle = Bass.CreateStream(SampleRate, channels, BassFlags.Decode,
@@ -282,17 +315,24 @@ namespace osu.Game.Rulesets.Replayer.Audio
 
             if (cts != null)
             {
-                try
+                try { cts.Cancel(); }
+                catch { }
+
+                if (mixerTask != null)
                 {
-                    cts.Cancel();
-                    cts.Dispose();
+                    try { mixerTask.GetAwaiter().GetResult(); }
+                    catch { }
                 }
+
+                try { cts.Dispose(); }
                 catch { }
 
                 cts = null;
             }
 
             mixerTask = null;
+            dataSignal?.Dispose();
+            dataSignal = null;
 
             if (fileStream != null)
             {
@@ -327,21 +367,52 @@ namespace osu.Game.Rulesets.Replayer.Audio
                 ArrayPool<byte>.Shared.Return(chunk.Buffer);
         }
 
-        private void zeroOutBuffer(IntPtr buffer, int length)
+        private static unsafe void zeroOutBuffer(IntPtr buffer, int length)
         {
-            if (muteZeroBuffer == null || muteZeroBuffer.Length < length)
-                muteZeroBuffer = new byte[Math.Max(length, 65536)];
+            if (buffer != IntPtr.Zero && length > 0)
+                new Span<byte>((void*)buffer, length).Clear();
+        }
 
-            Marshal.Copy(muteZeroBuffer, 0, buffer, length);
+        private void signalDataAvailable()
+        {
+            if (Interlocked.Exchange(ref signalPending, 1) == 0)
+            {
+                try
+                {
+                    dataSignal?.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                catch (SemaphoreFullException)
+                {
+                }
+            }
         }
 
         private void onTrackAudio(int handle, int channel, IntPtr buffer, int length, IntPtr user)
         {
             if (!isRecording || length <= 0) return;
 
+            if (trackQueue.Count >= max_queued_chunks)
+            {
+                if (MutePhysicalOutput)
+                    zeroOutBuffer(buffer, length);
+                return;
+            }
+
             byte[] data = ArrayPool<byte>.Shared.Rent(length);
             Marshal.Copy(buffer, data, 0, length);
-            trackQueue.Enqueue(new AudioChunk(data, length));
+
+            if (trackQueue.Count >= max_queued_chunks)
+            {
+                ArrayPool<byte>.Shared.Return(data);
+            }
+            else
+            {
+                trackQueue.Enqueue(new AudioChunk(data, length));
+                signalDataAvailable();
+            }
 
             if (MutePhysicalOutput)
                 zeroOutBuffer(buffer, length);
@@ -351,9 +422,25 @@ namespace osu.Game.Rulesets.Replayer.Audio
         {
             if (!isRecording || length <= 0) return;
 
+            if (sampleQueue.Count >= max_queued_chunks)
+            {
+                if (MutePhysicalOutput)
+                    zeroOutBuffer(buffer, length);
+                return;
+            }
+
             byte[] data = ArrayPool<byte>.Shared.Rent(length);
             Marshal.Copy(buffer, data, 0, length);
-            sampleQueue.Enqueue(new AudioChunk(data, length));
+
+            if (sampleQueue.Count >= max_queued_chunks)
+            {
+                ArrayPool<byte>.Shared.Return(data);
+            }
+            else
+            {
+                sampleQueue.Enqueue(new AudioChunk(data, length));
+                signalDataAvailable();
+            }
 
             if (MutePhysicalOutput)
                 zeroOutBuffer(buffer, length);
@@ -363,9 +450,25 @@ namespace osu.Game.Rulesets.Replayer.Audio
         {
             if (!isRecording || length <= 0) return;
 
+            if (globalQueue.Count >= max_queued_chunks)
+            {
+                if (MutePhysicalOutput)
+                    zeroOutBuffer(buffer, length);
+                return;
+            }
+
             byte[] data = ArrayPool<byte>.Shared.Rent(length);
             Marshal.Copy(buffer, data, 0, length);
-            globalQueue.Enqueue(new AudioChunk(data, length));
+
+            if (globalQueue.Count >= max_queued_chunks)
+            {
+                ArrayPool<byte>.Shared.Return(data);
+            }
+            else
+            {
+                globalQueue.Enqueue(new AudioChunk(data, length));
+                signalDataAvailable();
+            }
 
             if (MutePhysicalOutput)
                 zeroOutBuffer(buffer, length);
@@ -373,14 +476,24 @@ namespace osu.Game.Rulesets.Replayer.Audio
 
         private void mixingLoop(CancellationToken ct)
         {
-            var trackFifo = new CircularRingBuffer();
-            var sampleFifo = new CircularRingBuffer();
+            CircularRingBuffer? trackFifo = null;
+            CircularRingBuffer? sampleFifo = null;
+            byte[]? mixChunk = null;
+            byte[]? sampleChunk = null;
             bool hasObservedTrack = false;
-            byte[] mixChunk = new byte[4096];
-            byte[] sampleChunk = new byte[4096];
+
+            if (!isGlobalMixer)
+            {
+                trackFifo = new CircularRingBuffer();
+                sampleFifo = new CircularRingBuffer();
+                mixChunk = new byte[mix_chunk_bytes];
+                sampleChunk = new byte[mix_chunk_bytes];
+            }
 
             while (!ct.IsCancellationRequested)
             {
+                // Reset signalPending before draining queues so concurrent enqueues cannot be missed
+                Interlocked.Exchange(ref signalPending, 0);
                 bool hadData = false;
 
                 if (isGlobalMixer)
@@ -396,20 +509,20 @@ namespace osu.Game.Rulesets.Replayer.Audio
                     while (trackQueue.TryDequeue(out var chunk))
                     {
                         hadData = true;
-                        trackFifo.Write(chunk.Buffer, 0, chunk.Length);
+                        trackFifo!.Write(chunk.Buffer, 0, chunk.Length);
                         ArrayPool<byte>.Shared.Return(chunk.Buffer);
                     }
 
                     while (sampleQueue.TryDequeue(out var chunk))
                     {
                         hadData = true;
-                        sampleFifo.Write(chunk.Buffer, 0, chunk.Length);
+                        sampleFifo!.Write(chunk.Buffer, 0, chunk.Length);
                         ArrayPool<byte>.Shared.Return(chunk.Buffer);
                     }
 
                     if (!hasObservedTrack)
                     {
-                        if (trackFifo.Length > 0)
+                        if (trackFifo!.Length > 0)
                         {
                             hasObservedTrack = true;
 
@@ -421,7 +534,7 @@ namespace osu.Game.Rulesets.Replayer.Audio
 
                                 if (leadInBytes > 0 && fileStream != null)
                                 {
-                                    byte[] silenceBuffer = new byte[Math.Min(leadInBytes, 4096)];
+                                    byte[] silenceBuffer = new byte[Math.Min(leadInBytes, mix_chunk_bytes)];
                                     int remaining = leadInBytes;
 
                                     while (remaining > 0)
@@ -437,7 +550,7 @@ namespace osu.Game.Rulesets.Replayer.Audio
                         else
                         {
                             // Before track produces its first audio chunk, discard excess pre-roll silence from sampleFifo
-                            if (sampleFifo.Length > 2048)
+                            if (sampleFifo!.Length > 2048)
                                 sampleFifo.Discard(sampleFifo.Length - 2048);
                         }
                     }
@@ -445,35 +558,30 @@ namespace osu.Game.Rulesets.Replayer.Audio
                     if (hasObservedTrack)
                     {
                         // Track audio is the master timebase. Hit sounds are mixed additively in real-time.
-                        while (trackFifo.Length >= 4096)
+                        while (trackFifo!.Length >= mix_chunk_bytes)
                         {
-                            int trackBytes = trackFifo.Read(mixChunk, 0, 4096);
-                            int sampleBytes = sampleFifo.Read(sampleChunk, 0, trackBytes);
+                            int trackBytes = trackFifo.Read(mixChunk!, 0, mix_chunk_bytes);
+                            int sampleBytes = sampleFifo!.Read(sampleChunk!, 0, trackBytes);
 
-                            int samples = sampleBytes / 2;
-
-                            for (int i = 0; i < samples; i++)
-                            {
-                                int byteIdx = i * 2;
-                                short t = BitConverter.ToInt16(mixChunk, byteIdx);
-                                short s = BitConverter.ToInt16(sampleChunk, byteIdx);
-                                short mixed = (short)Math.Clamp(t + s, short.MinValue, short.MaxValue);
-
-                                mixChunk[byteIdx] = (byte)(mixed & 0xFF);
-                                mixChunk[byteIdx + 1] = (byte)((mixed >> 8) & 0xFF);
-                            }
-
-                            if (fileStream != null)
-                            {
-                                fileStream.Write(mixChunk, 0, trackBytes);
-                                Interlocked.Add(ref totalBytesWritten, trackBytes);
-                            }
+                            mixAndWriteChunk(mixChunk!, sampleChunk!, trackBytes, sampleBytes);
                         }
                     }
                 }
 
                 if (!hadData)
-                    Thread.Sleep(5);
+                {
+                    if (Volatile.Read(ref signalPending) != 0)
+                        continue;
+
+                    try
+                    {
+                        dataSignal?.Wait(ct);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                }
             }
 
             if (isGlobalMixer)
@@ -485,57 +593,60 @@ namespace osu.Game.Rulesets.Replayer.Audio
             {
                 while (trackQueue.TryDequeue(out var chunk))
                 {
-                    trackFifo.Write(chunk.Buffer, 0, chunk.Length);
+                    trackFifo!.Write(chunk.Buffer, 0, chunk.Length);
                     ArrayPool<byte>.Shared.Return(chunk.Buffer);
                 }
 
                 while (sampleQueue.TryDequeue(out var chunk))
                 {
-                    sampleFifo.Write(chunk.Buffer, 0, chunk.Length);
+                    sampleFifo!.Write(chunk.Buffer, 0, chunk.Length);
                     ArrayPool<byte>.Shared.Return(chunk.Buffer);
                 }
 
                 if (hasObservedTrack)
                 {
-                    while (trackFifo.Length > 0)
+                    while (trackFifo!.Length > 0)
                     {
-                        int trackBytes = trackFifo.Read(mixChunk, 0, Math.Min(mixChunk.Length, trackFifo.Length));
-                        int sampleBytes = sampleFifo.Read(sampleChunk, 0, trackBytes);
+                        int trackBytes = trackFifo.Read(mixChunk!, 0, Math.Min(mixChunk!.Length, trackFifo.Length));
+                        int sampleBytes = sampleFifo!.Read(sampleChunk!, 0, trackBytes);
 
-                        int samples = sampleBytes / 2;
-
-                        for (int i = 0; i < samples; i++)
-                        {
-                            int byteIdx = i * 2;
-                            short t = BitConverter.ToInt16(mixChunk, byteIdx);
-                            short s = BitConverter.ToInt16(sampleChunk, byteIdx);
-                            short mixed = (short)Math.Clamp(t + s, short.MinValue, short.MaxValue);
-
-                            mixChunk[byteIdx] = (byte)(mixed & 0xFF);
-                            mixChunk[byteIdx + 1] = (byte)((mixed >> 8) & 0xFF);
-                        }
-
-                        if (fileStream != null)
-                        {
-                            fileStream.Write(mixChunk, 0, trackBytes);
-                            Interlocked.Add(ref totalBytesWritten, trackBytes);
-                        }
+                        mixAndWriteChunk(mixChunk!, sampleChunk!, trackBytes, sampleBytes);
                     }
                 }
                 else
                 {
                     // Fallback if no track was ever played (e.g. unit tests or hit sound tests)
-                    while (sampleFifo.Length > 0)
+                    while (sampleFifo!.Length > 0)
                     {
-                        int sampleBytes = sampleFifo.Read(sampleChunk, 0, Math.Min(sampleChunk.Length, sampleFifo.Length));
+                        int sampleBytes = sampleFifo.Read(sampleChunk!, 0, Math.Min(sampleChunk!.Length, sampleFifo.Length));
 
                         if (fileStream != null)
                         {
-                            fileStream.Write(sampleChunk, 0, sampleBytes);
+                            fileStream.Write(sampleChunk!, 0, sampleBytes);
                             Interlocked.Add(ref totalBytesWritten, sampleBytes);
                         }
                     }
                 }
+            }
+        }
+
+        private void mixAndWriteChunk(byte[] mixChunk, byte[] sampleChunk, int trackBytes, int sampleBytes)
+        {
+            int samples = sampleBytes / 2;
+
+            if (samples > 0)
+            {
+                Span<short> trackSamples = MemoryMarshal.Cast<byte, short>(mixChunk.AsSpan(0, samples * 2));
+                ReadOnlySpan<short> hitSamples = MemoryMarshal.Cast<byte, short>(sampleChunk.AsSpan(0, samples * 2));
+
+                for (int i = 0; i < samples; i++)
+                    trackSamples[i] = (short)Math.Clamp(trackSamples[i] + hitSamples[i], short.MinValue, short.MaxValue);
+            }
+
+            if (fileStream != null)
+            {
+                fileStream.Write(mixChunk, 0, trackBytes);
+                Interlocked.Add(ref totalBytesWritten, trackBytes);
             }
         }
 
@@ -551,27 +662,23 @@ namespace osu.Game.Rulesets.Replayer.Audio
             {
                 if (isGlobalFloat)
                 {
-                    // Convert 32-bit float PCM to 16-bit signed PCM
+                    // Convert 32-bit float PCM to 16-bit signed PCM using reusable scratch buffer
                     int floatCount = chunk.Length / 4;
                     int pcmByteCount = floatCount * 2;
-                    byte[] pcmOutput = ArrayPool<byte>.Shared.Rent(pcmByteCount);
 
-                    try
+                    if (pcmByteCount > 0)
                     {
+                        if (globalPcmScratch == null || globalPcmScratch.Length < pcmByteCount)
+                            globalPcmScratch = new byte[pcmByteCount];
+
+                        ReadOnlySpan<float> srcFloats = MemoryMarshal.Cast<byte, float>(chunk.Buffer.AsSpan(0, floatCount * 4));
+                        Span<short> dstShorts = MemoryMarshal.Cast<byte, short>(globalPcmScratch.AsSpan(0, pcmByteCount));
+
                         for (int i = 0; i < floatCount; i++)
-                        {
-                            float sample = BitConverter.ToSingle(chunk.Buffer, i * 4);
-                            short pcm = (short)Math.Clamp((int)(sample * 32767f), short.MinValue, short.MaxValue);
-                            pcmOutput[i * 2] = (byte)(pcm & 0xFF);
-                            pcmOutput[i * 2 + 1] = (byte)((pcm >> 8) & 0xFF);
-                        }
+                            dstShorts[i] = (short)Math.Clamp((int)(srcFloats[i] * 32767f), short.MinValue, short.MaxValue);
 
-                        fileStream.Write(pcmOutput, 0, pcmByteCount);
+                        fileStream.Write(globalPcmScratch, 0, pcmByteCount);
                         Interlocked.Add(ref totalBytesWritten, pcmByteCount);
-                    }
-                    finally
-                    {
-                        ArrayPool<byte>.Shared.Return(pcmOutput);
                     }
                 }
                 else
@@ -655,6 +762,8 @@ namespace osu.Game.Rulesets.Replayer.Audio
                     catch (OperationCanceledException) { }
                 }
             }
+
+            globalPcmScratch = null;
 
             // Finalize WAV header with actual data length and detected sample rate
             if (fileStream != null)

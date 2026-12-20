@@ -43,6 +43,11 @@ namespace osu.Game.Rulesets.Replayer.Rendering
         private double currentFps;
         private double currentSpeed;
         private bool hasStarted;
+        private string fpsSuffix = "0.0 fps (0.00x)";
+        private int lastTextFrameIndex = int.MinValue;
+        private double lastTextRoundedTime = double.NaN;
+        private double lastTextRoundedDelta = double.NaN;
+        private string lastTextFpsSuffix = string.Empty;
 
         public FrameIndicator(int targetFps = 60)
         {
@@ -141,6 +146,7 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                 hasStarted = true;
                 currentFps = 0.0;
                 currentSpeed = 0.0;
+                fpsSuffix = "0.0 fps (0.00x)";
             }
             else
             {
@@ -173,12 +179,26 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                         currentSpeed = currentSpeed * 0.5 + instantSpeed * 0.5;
                     }
 
+                    fpsSuffix = $"{currentFps:F1} fps ({currentSpeed:F2}x)";
                     windowStartTimestamp = now;
                     windowStartFrame = frameIndex;
                 }
             }
 
-            text.Text = $"F: #{frameIndex:D5} | {currentTime:F1}ms | Δ{deltaMs:F1}ms | {currentFps:F1} fps ({currentSpeed:F2}x)";
+            double roundedTime = Math.Round(currentTime, 1);
+            double roundedDelta = Math.Round(deltaMs, 1);
+
+            if (frameIndex != lastTextFrameIndex
+                || roundedTime != lastTextRoundedTime
+                || roundedDelta != lastTextRoundedDelta
+                || !ReferenceEquals(fpsSuffix, lastTextFpsSuffix))
+            {
+                lastTextFrameIndex = frameIndex;
+                lastTextRoundedTime = roundedTime;
+                lastTextRoundedDelta = roundedDelta;
+                lastTextFpsSuffix = fpsSuffix;
+                text.Text = $"F: #{frameIndex:D5} | {currentTime:F1}ms | Δ{deltaMs:F1}ms | {fpsSuffix}";
+            }
 
             float range = bar_width - ticker_width;
             float step = 4f;

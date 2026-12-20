@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 using osu.Framework.Allocation;
 using osu.Framework.Bindables;
 using osu.Framework.Extensions;
@@ -195,31 +197,15 @@ namespace osu.Game.Rulesets.Replayer.UI
 
             private OsuDirectorySelector directorySelector = null!;
             private RoundedButton selectButton = null!;
+            private CancellationTokenSource? resolveCts;
+            private bool userNavigated;
+            private bool isProgrammaticNavigation;
+            private bool sawInitialFrameworkPath;
 
             public DirectoryChooserPopover(Bindable<string> current, LocalisableString? selectButtonText = null)
                 : base(false)
             {
                 this.current = current;
-
-                string? initialPath = null;
-
-                if (!string.IsNullOrWhiteSpace(current.Value))
-                {
-                    if (Directory.Exists(current.Value))
-                        initialPath = current.Value;
-                    else
-                    {
-                        try
-                        {
-                            string? parent = Path.GetDirectoryName(current.Value);
-                            if (!string.IsNullOrWhiteSpace(parent) && Directory.Exists(parent))
-                                initialPath = parent;
-                        }
-                        catch
-                        {
-                        }
-                    }
-                }
 
                 Child = new Container
                 {
@@ -237,7 +223,7 @@ namespace osu.Game.Rulesets.Replayer.UI
                         {
                             new Drawable[]
                             {
-                                directorySelector = new OsuDirectorySelector(initialPath)
+                                directorySelector = new OsuDirectorySelector
                                 {
                                     RelativeSizeAxes = Axes.Both,
                                 }
@@ -292,10 +278,89 @@ namespace osu.Game.Rulesets.Replayer.UI
             {
                 base.LoadComplete();
 
-                directorySelector.CurrentPath.BindValueChanged(e =>
+                sawInitialFrameworkPath = directorySelector.CurrentPath.Value != null;
+                selectButton.Enabled.Value = directorySelector.CurrentPath.Value != null;
+
+                directorySelector.CurrentPath.ValueChanged += e =>
                 {
                     selectButton.Enabled.Value = e.NewValue != null;
-                }, true);
+
+                    if (isProgrammaticNavigation)
+                        return;
+
+                    if (!sawInitialFrameworkPath && e.OldValue == null)
+                    {
+                        sawInitialFrameworkPath = true;
+                        return;
+                    }
+
+                    userNavigated = true;
+                };
+
+                string? targetPath = current.Value;
+
+                if (!string.IsNullOrWhiteSpace(targetPath))
+                {
+                    resolveCts = new CancellationTokenSource();
+                    CancellationToken ct = resolveCts.Token;
+
+                    Task.Run(() =>
+                    {
+                        if (ct.IsCancellationRequested)
+                            return;
+
+                        string? resolved = null;
+
+                        try
+                        {
+                            if (Directory.Exists(targetPath))
+                            {
+                                resolved = targetPath;
+                            }
+                            else
+                            {
+                                string? parent = Path.GetDirectoryName(targetPath);
+                                if (!string.IsNullOrWhiteSpace(parent) && Directory.Exists(parent))
+                                    resolved = parent;
+                            }
+                        }
+                        catch
+                        {
+                        }
+
+                        if (ct.IsCancellationRequested || string.IsNullOrEmpty(resolved))
+                            return;
+
+                        Schedule(() =>
+                        {
+                            if (IsDisposed || ct.IsCancellationRequested || userNavigated)
+                                return;
+
+                            isProgrammaticNavigation = true;
+
+                            try
+                            {
+                                directorySelector.CurrentPath.Value = new DirectoryInfo(resolved);
+                            }
+                            finally
+                            {
+                                isProgrammaticNavigation = false;
+                            }
+                        });
+                    }, ct);
+                }
+            }
+
+            protected override void Dispose(bool isDisposing)
+            {
+                if (isDisposing)
+                {
+                    resolveCts?.Cancel();
+                    resolveCts?.Dispose();
+                    resolveCts = null;
+                }
+
+                base.Dispose(isDisposing);
             }
         }
     }

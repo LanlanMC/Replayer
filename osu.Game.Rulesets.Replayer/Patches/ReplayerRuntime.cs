@@ -1,9 +1,10 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.Loader;
+using System.Threading;
 using HarmonyLib;
 using osu.Framework.Graphics.Cursor;
 using osu.Framework.Logging;
@@ -17,9 +18,12 @@ namespace osu.Game.Rulesets.Replayer.Patches
 {
     public static class ReplayerRuntime
     {
-        public static bool IsInstalled { get; private set; }
+        private static readonly Lock runtime_lock = new Lock();
+        private static volatile bool isInstalled;
+        private static volatile bool resourceResolversInitialized;
 
-        private static bool resourceResolversInitialized;
+        public static bool IsInstalled => isInstalled;
+
         private static readonly ConcurrentDictionary<string, Assembly> satellite_assembly_cache = new(StringComparer.OrdinalIgnoreCase);
 
         public static Assembly? GetOrLoadSatelliteAssembly(string culture, AssemblyLoadContext? alc = null)
@@ -60,77 +64,94 @@ namespace osu.Game.Rulesets.Replayer.Patches
             if (resourceResolversInitialized)
                 return;
 
-            resourceResolversInitialized = true;
-
-            try
+            lock (runtime_lock)
             {
-                var assembly = typeof(ReplayerRuntime).Assembly;
-                string assemblyName = assembly.GetName().Name ?? "osu.Game.Rulesets.Replayer";
-                string satellitePrefix = $"{assemblyName}.resources";
+                if (resourceResolversInitialized)
+                    return;
 
-                Assembly? resolveSatellite(string requestedFullName)
+                try
                 {
-                    var requestedName = new AssemblyName(requestedFullName);
+                    var assembly = typeof(ReplayerRuntime).Assembly;
+                    string assemblyName = assembly.GetName().Name ?? "osu.Game.Rulesets.Replayer";
+                    string satellitePrefix = $"{assemblyName}.resources";
 
-                    if (requestedName.Name == "Vortice.MediaFoundation")
+                    Assembly? resolveSatellite(string? requestedFullName)
                     {
-                        string currentDir = Path.GetDirectoryName(assembly.Location) ?? AppDomain.CurrentDomain.BaseDirectory;
-                        string candidate = Path.Combine(currentDir, "Vortice.MediaFoundation.dll");
-                        if (File.Exists(candidate))
-                            return Assembly.LoadFrom(candidate);
+                        if (string.IsNullOrEmpty(requestedFullName))
+                            return null;
 
-                        string candidateBase = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Vortice.MediaFoundation.dll");
-                        if (File.Exists(candidateBase))
-                            return Assembly.LoadFrom(candidateBase);
-                    }
+                        bool isVortice = requestedFullName.StartsWith("Vortice.MediaFoundation", StringComparison.OrdinalIgnoreCase);
+                        bool isSatellite = !isVortice && requestedFullName.StartsWith(satellitePrefix, StringComparison.OrdinalIgnoreCase);
 
-                    if (requestedName.Name != satellitePrefix)
-                        return null;
+                        if (!isVortice && !isSatellite)
+                            return null;
 
-                    string culture = requestedName.CultureName ?? "";
+                        var requestedName = new AssemblyName(requestedFullName);
 
-                    if (string.IsNullOrEmpty(culture))
-                        return null;
-
-                    return GetOrLoadSatelliteAssembly(culture);
-                }
-
-                AppDomain.CurrentDomain.AssemblyResolve += (_, args) => resolveSatellite(args.Name);
-
-                var alc = AssemblyLoadContext.GetLoadContext(assembly);
-
-                if (alc != null && alc != AssemblyLoadContext.Default)
-                {
-                    alc.Resolving += (context, name) =>
-                    {
-                        if (name.Name == "Vortice.MediaFoundation")
+                        if (isVortice && string.Equals(requestedName.Name, "Vortice.MediaFoundation", StringComparison.Ordinal))
                         {
                             string currentDir = Path.GetDirectoryName(assembly.Location) ?? AppDomain.CurrentDomain.BaseDirectory;
                             string candidate = Path.Combine(currentDir, "Vortice.MediaFoundation.dll");
                             if (File.Exists(candidate))
-                                return context.LoadFromAssemblyPath(candidate);
+                                return Assembly.LoadFrom(candidate);
 
                             string candidateBase = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Vortice.MediaFoundation.dll");
                             if (File.Exists(candidateBase))
-                                return context.LoadFromAssemblyPath(candidateBase);
+                                return Assembly.LoadFrom(candidateBase);
                         }
 
-                        if (name.Name != satellitePrefix)
+                        if (!string.Equals(requestedName.Name, satellitePrefix, StringComparison.Ordinal))
                             return null;
 
-                        string culture = name.CultureName ?? "";
+                        string culture = requestedName.CultureName ?? "";
 
                         if (string.IsNullOrEmpty(culture))
                             return null;
 
-                        return GetOrLoadSatelliteAssembly(culture, context);
-                    };
+                        return GetOrLoadSatelliteAssembly(culture);
+                    }
+
+                    AppDomain.CurrentDomain.AssemblyResolve += (_, args) => resolveSatellite(args.Name);
+
+                    var alc = AssemblyLoadContext.GetLoadContext(assembly);
+
+                    if (alc != null && alc != AssemblyLoadContext.Default)
+                    {
+                        alc.Resolving += (context, name) =>
+                        {
+                            if (name.Name == "Vortice.MediaFoundation")
+                            {
+                                string currentDir = Path.GetDirectoryName(assembly.Location) ?? AppDomain.CurrentDomain.BaseDirectory;
+                                string candidate = Path.Combine(currentDir, "Vortice.MediaFoundation.dll");
+                                if (File.Exists(candidate))
+                                    return context.LoadFromAssemblyPath(candidate);
+
+                                string candidateBase = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Vortice.MediaFoundation.dll");
+                                if (File.Exists(candidateBase))
+                                    return context.LoadFromAssemblyPath(candidateBase);
+                            }
+
+                            if (name.Name != satellitePrefix)
+                                return null;
+
+                            string culture = name.CultureName ?? "";
+
+                            if (string.IsNullOrEmpty(culture))
+                                return null;
+
+                            return GetOrLoadSatelliteAssembly(culture, context);
+                        };
+                    }
                 }
-            }
-            catch (Exception ex)
-            {
-                Logger.Log($"Replayer: Failed to initialize embedded satellite resource resolver: {ex.Message}",
-                    LoggingTarget.Runtime, LogLevel.Debug);
+                catch (Exception ex)
+                {
+                    Logger.Log($"Replayer: Failed to initialize embedded satellite resource resolver: {ex.Message}",
+                        LoggingTarget.Runtime, LogLevel.Debug);
+                }
+                finally
+                {
+                    resourceResolversInitialized = true;
+                }
             }
         }
 
@@ -138,132 +159,148 @@ namespace osu.Game.Rulesets.Replayer.Patches
         {
             InitializeResourceResolvers();
 
-            if (IsInstalled)
+            if (isInstalled)
                 return;
 
-            try
+            lock (runtime_lock)
             {
-                var harmony = new Harmony(harmonyId);
-                int installed = 0;
+                if (isInstalled)
+                    return;
 
-                // Patch BeatmapLeaderboardScore (Song Select Leaderboard)
-                installed += patchIsolated(
-                    harmony,
-                    "BeatmapLeaderboardScore.ContextMenuItems",
-                    () =>
-                    {
-                        var map = typeof(BeatmapLeaderboardScore).GetInterfaceMap(typeof(IHasContextMenu));
-                        return map.TargetMethods.FirstOrDefault(m => m.Name.EndsWith("get_ContextMenuItems", StringComparison.Ordinal));
-                    },
-                    postfix: nameof(ScoreContextMenuPatch.BeatmapLeaderboardScorePostfix),
-                    patchClass: typeof(ScoreContextMenuPatch)
-                );
+                try
+                {
+                    var harmony = new Harmony(harmonyId);
+                    int installed = 0;
 
-                // Patch RulesetStore.resolveRulesetDependencyAssembly (Prevent hijacking of satellite resource assemblies)
-                installed += patchIsolated(
-                    harmony,
-                    "RulesetStore.resolveRulesetDependencyAssembly",
-                    () => AccessTools.Method(typeof(RulesetStore), "resolveRulesetDependencyAssembly"),
-                    prefix: nameof(RulesetStorePatch.Prefix),
-                    patchClass: typeof(RulesetStorePatch)
-                );
+                    // Patch BeatmapLeaderboardScore (Song Select Leaderboard)
+                    installed += patchIsolated(
+                        harmony,
+                        "BeatmapLeaderboardScore.ContextMenuItems",
+                        () =>
+                        {
+                            var map = typeof(BeatmapLeaderboardScore).GetInterfaceMap(typeof(IHasContextMenu));
+                            return map.TargetMethods.FirstOrDefault(m => m.Name.EndsWith("get_ContextMenuItems", StringComparison.Ordinal));
+                        },
+                        postfix: nameof(ScoreContextMenuPatch.BeatmapLeaderboardScorePostfix),
+                        patchClass: typeof(ScoreContextMenuPatch)
+                    );
 
-                // Patch RealmRulesetStore.AvailableRulesets (Hide Replayer ruleset stub from client toolbar / song select)
-                installed += patchIsolated(
-                    harmony,
-                    "RealmRulesetStore.AvailableRulesets",
-                    () => AccessTools.PropertyGetter(typeof(RealmRulesetStore), nameof(RealmRulesetStore.AvailableRulesets))
-                          ?? AccessTools.Method(typeof(RealmRulesetStore), "get_AvailableRulesets"),
-                    postfix: nameof(RulesetFilterPatch.AvailableRulesetsPostfix),
-                    patchClass: typeof(RulesetFilterPatch)
-                );
+                    // Patch RulesetStore.resolveRulesetDependencyAssembly (Prevent hijacking of satellite resource assemblies)
+                    installed += patchIsolated(
+                        harmony,
+                        "RulesetStore.resolveRulesetDependencyAssembly",
+                        () => AccessTools.Method(typeof(RulesetStore), "resolveRulesetDependencyAssembly"),
+                        prefix: nameof(RulesetStorePatch.Prefix),
+                        patchClass: typeof(RulesetStorePatch)
+                    );
 
-                // Patch GameHost.Swap (Intercept frame render completion for offline deterministic capture)
-                installed += patchIsolated(
-                    harmony,
-                    "GameHost.Swap",
-                    () => AccessTools.Method(typeof(GameHost), "Swap"),
-                    prefix: nameof(GameHostSwapPatch.Prefix),
-                    patchClass: typeof(GameHostSwapPatch)
-                );
+                    // Patch RealmRulesetStore.AvailableRulesets (Hide Replayer ruleset stub from client toolbar / song select)
+                    installed += patchIsolated(
+                        harmony,
+                        "RealmRulesetStore.AvailableRulesets",
+                        () => AccessTools.PropertyGetter(typeof(RealmRulesetStore), nameof(RealmRulesetStore.AvailableRulesets))
+                              ?? AccessTools.Method(typeof(RealmRulesetStore), "get_AvailableRulesets"),
+                        postfix: nameof(RulesetFilterPatch.AvailableRulesetsPostfix),
+                        patchClass: typeof(RulesetFilterPatch)
+                    );
 
-                var cursorTrailType = Type.GetType("osu.Game.Rulesets.Osu.UI.Cursor.CursorTrail, osu.Game.Rulesets.Osu")
-                                      ?? AppDomain.CurrentDomain.GetAssemblies()
-                                                  .Select(a => a.GetType("osu.Game.Rulesets.Osu.UI.Cursor.CursorTrail"))
-                                                  .FirstOrDefault(t => t != null);
+                    // Patch GameHost.Swap (Intercept frame render completion for offline deterministic capture)
+                    installed += patchIsolated(
+                        harmony,
+                        "GameHost.Swap",
+                        () => AccessTools.Method(typeof(GameHost), "Swap"),
+                        prefix: nameof(GameHostSwapPatch.Prefix),
+                        patchClass: typeof(GameHostSwapPatch)
+                    );
 
-                // Patch CursorTrail.Update (Bind deterministic offline video clock and reset fade)
-                installed += patchIsolated(
-                    harmony,
-                    "CursorTrail.Update",
-                    () => cursorTrailType != null ? AccessTools.Method(cursorTrailType, "Update") : null,
-                    prefix: nameof(CursorTrailPatch.UpdatePrefix),
-                    patchClass: typeof(CursorTrailPatch)
-                );
+                    var cursorTrailType = Type.GetType("osu.Game.Rulesets.Osu.UI.Cursor.CursorTrail, osu.Game.Rulesets.Osu")
+                                          ?? findTypeInLoadedAssemblies("osu.Game.Rulesets.Osu.UI.Cursor.CursorTrail");
 
-                // Patch ArgonSongProgressBar.Update (Immediate deterministic progress during offline rendering)
-                installed += patchIsolated(
-                    harmony,
-                    "ArgonSongProgressBar.Update",
-                    () => AccessTools.Method(typeof(ArgonSongProgressBar), "Update"),
-                    postfix: nameof(SongProgressBarPatch.ArgonUpdatePostfix),
-                    patchClass: typeof(SongProgressBarPatch)
-                );
+                    // Patch CursorTrail.Update (Bind deterministic offline video clock and reset fade)
+                    installed += patchIsolated(
+                        harmony,
+                        "CursorTrail.Update",
+                        () => cursorTrailType != null ? AccessTools.Method(cursorTrailType, "Update") : null,
+                        prefix: nameof(CursorTrailPatch.UpdatePrefix),
+                        patchClass: typeof(CursorTrailPatch)
+                    );
 
-                // Patch DefaultSongProgressBar.Update (Immediate deterministic progress during offline rendering)
-                installed += patchIsolated(
-                    harmony,
-                    "DefaultSongProgressBar.Update",
-                    () => AccessTools.Method(typeof(DefaultSongProgressBar), "Update"),
-                    postfix: nameof(SongProgressBarPatch.DefaultUpdatePostfix),
-                    patchClass: typeof(SongProgressBarPatch)
-                );
+                    // Patch ArgonSongProgressBar.Update (Immediate deterministic progress during offline rendering)
+                    installed += patchIsolated(
+                        harmony,
+                        "ArgonSongProgressBar.Update",
+                        () => AccessTools.Method(typeof(ArgonSongProgressBar), "Update"),
+                        prefix: nameof(SongProgressBarPatch.ArgonUpdatePrefix),
+                        patchClass: typeof(SongProgressBarPatch)
+                    );
 
-                // Patch ClicksPerSecondController.Update (O(1) scanning and pruning for offline rendering)
-                installed += patchIsolated(
-                    harmony,
-                    "ClicksPerSecondController.Update",
-                    () => AccessTools.Method(typeof(ClicksPerSecondController), "Update"),
-                    prefix: nameof(ClicksPerSecondPatch.UpdatePrefix),
-                    patchClass: typeof(ClicksPerSecondPatch)
-                );
+                    // Patch DefaultSongProgressBar.Update (Immediate deterministic progress during offline rendering)
+                    installed += patchIsolated(
+                        harmony,
+                        "DefaultSongProgressBar.Update",
+                        () => AccessTools.Method(typeof(DefaultSongProgressBar), "Update"),
+                        prefix: nameof(SongProgressBarPatch.DefaultUpdatePrefix),
+                        patchClass: typeof(SongProgressBarPatch)
+                    );
 
-                // Patch FrameStabilityContainer.UpdateSubTree (Uncap 10ms hardware timeout during offline rendering)
-                installed += patchIsolated(
-                    harmony,
-                    "FrameStabilityContainer.UpdateSubTree",
-                    () => AccessTools.Method(typeof(FrameStabilityContainer), nameof(FrameStabilityContainer.UpdateSubTree)),
-                    transpiler: nameof(FrameStabilityContainerPatch.UpdateSubTreeTranspiler),
-                    patchClass: typeof(FrameStabilityContainerPatch)
-                );
+                    // Patch ClicksPerSecondController.Update (O(1) scanning and pruning for offline rendering)
+                    installed += patchIsolated(
+                        harmony,
+                        "ClicksPerSecondController.Update",
+                        () => AccessTools.Method(typeof(ClicksPerSecondController), "Update"),
+                        prefix: nameof(ClicksPerSecondPatch.UpdatePrefix),
+                        patchClass: typeof(ClicksPerSecondPatch)
+                    );
 
-                // Patch BassAudioMixer.ChannelPlay (Intercept hitsounds for offline collection and suppress physical sound)
-                installed += patchIsolated(
-                    harmony,
-                    "BassAudioMixer.ChannelPlay",
-                    () => AccessTools.Method("osu.Framework.Audio.Mixing.Bass.BassAudioMixer:ChannelPlay"),
-                    prefix: nameof(BassAudioMixerPatch.ChannelPlayPrefix),
-                    patchClass: typeof(BassAudioMixerPatch)
-                );
+                    // Patch FrameStabilityContainer.UpdateSubTree (Uncap 10ms hardware timeout during offline rendering)
+                    installed += patchIsolated(
+                        harmony,
+                        "FrameStabilityContainer.UpdateSubTree",
+                        () => AccessTools.Method(typeof(FrameStabilityContainer), nameof(FrameStabilityContainer.UpdateSubTree)),
+                        transpiler: nameof(FrameStabilityContainerPatch.UpdateSubTreeTranspiler),
+                        patchClass: typeof(FrameStabilityContainerPatch)
+                    );
 
-                // Patch BassAudioMixer.ChannelPause (Intercept looping sample stop for offline collection)
-                installed += patchIsolated(
-                    harmony,
-                    "BassAudioMixer.ChannelPause",
-                    () => AccessTools.Method("osu.Framework.Audio.Mixing.Bass.BassAudioMixer:ChannelPause"),
-                    prefix: nameof(BassAudioMixerPatch.ChannelPausePrefix),
-                    patchClass: typeof(BassAudioMixerPatch)
-                );
+                    // Patch BassAudioMixer.ChannelPlay (Intercept hitsounds for offline collection and suppress physical sound)
+                    installed += patchIsolated(
+                        harmony,
+                        "BassAudioMixer.ChannelPlay",
+                        () => AccessTools.Method("osu.Framework.Audio.Mixing.Bass.BassAudioMixer:ChannelPlay"),
+                        prefix: nameof(BassAudioMixerPatch.ChannelPlayPrefix),
+                        patchClass: typeof(BassAudioMixerPatch)
+                    );
 
-                IsInstalled = installed > 0;
-                Logger.Log($"Replayer: Harmony runtime initialization finished with {installed} patches installed.",
-                    LoggingTarget.Runtime, LogLevel.Debug);
+                    // Patch BassAudioMixer.ChannelPause (Intercept looping sample stop for offline collection)
+                    installed += patchIsolated(
+                        harmony,
+                        "BassAudioMixer.ChannelPause",
+                        () => AccessTools.Method("osu.Framework.Audio.Mixing.Bass.BassAudioMixer:ChannelPause"),
+                        prefix: nameof(BassAudioMixerPatch.ChannelPausePrefix),
+                        patchClass: typeof(BassAudioMixerPatch)
+                    );
+
+                    isInstalled = installed > 0;
+                    Logger.Log($"Replayer: Harmony runtime initialization finished with {installed} patches installed.",
+                        LoggingTarget.Runtime, LogLevel.Debug);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log($"Replayer: Fatal error during Harmony patch installation: {ex.Message}",
+                        LoggingTarget.Runtime, LogLevel.Error);
+                }
             }
-            catch (Exception ex)
+        }
+
+        private static Type? findTypeInLoadedAssemblies(string fullName)
+        {
+            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
             {
-                Logger.Log($"Replayer: Fatal error during Harmony patch installation: {ex.Message}",
-                    LoggingTarget.Runtime, LogLevel.Error);
+                var type = asm.GetType(fullName);
+                if (type != null)
+                    return type;
             }
+
+            return null;
         }
 
         private static int patchIsolated(
@@ -287,18 +324,9 @@ namespace osu.Game.Rulesets.Replayer.Patches
                 }
 
                 var cls = patchClass ?? typeof(ScoreContextMenuPatch);
-                var prefixMethod = prefix != null
-                    ? cls.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static).FirstOrDefault(m => m.Name == prefix)
-                      ?? AccessTools.Method(cls, prefix)
-                    : null;
-                var postfixMethod = postfix != null
-                    ? cls.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static).FirstOrDefault(m => m.Name == postfix)
-                      ?? AccessTools.Method(cls, postfix)
-                    : null;
-                var transpilerMethod = transpiler != null
-                    ? cls.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static).FirstOrDefault(m => m.Name == transpiler)
-                      ?? AccessTools.Method(cls, transpiler)
-                    : null;
+                var prefixMethod = prefix != null ? AccessTools.Method(cls, prefix) : null;
+                var postfixMethod = postfix != null ? AccessTools.Method(cls, postfix) : null;
+                var transpilerMethod = transpiler != null ? AccessTools.Method(cls, transpiler) : null;
 
                 harmony.Patch(
                     target,

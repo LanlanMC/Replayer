@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq.Expressions;
 using System.Reflection;
+using System.Threading;
 using ManagedBass;
 using osu.Framework.Audio.Sample;
 using osu.Framework.Logging;
@@ -37,13 +39,14 @@ namespace osu.Game.Rulesets.Replayer.Audio
     public static class OfflineHitsoundCollector
     {
         private static readonly ConcurrentDictionary<int, CachedSampleData> sample_cache = new();
-        private static readonly List<HitsoundEvent> events = new();
+        private static readonly Lock sample_load_lock = new Lock();
+        private static List<HitsoundEvent> events = new(1024);
         private static readonly object events_lock = new();
 
-        private static FieldInfo? sample_field;
-        private static PropertyInfo? sample_id_prop;
+        private static Func<object, int>? sample_id_getter;
+        private static volatile bool isCollecting;
 
-        public static bool IsCollecting { get; private set; }
+        public static bool IsCollecting => isCollecting;
 
         public static double CurrentTime { get; set; }
         public static double StartCaptureTime { get; private set; }
@@ -59,13 +62,39 @@ namespace osu.Game.Rulesets.Replayer.Audio
             try
             {
                 var sampleChannelBassType = typeof(SampleChannel).Assembly.GetType("osu.Framework.Audio.Sample.SampleChannelBass");
+                var sampleBassType = typeof(SampleChannel).Assembly.GetType("osu.Framework.Audio.Sample.SampleBass");
 
-                if (sampleChannelBassType != null)
+                if (sampleChannelBassType != null && sampleBassType != null)
                 {
-                    sample_field = sampleChannelBassType.GetField("sample", BindingFlags.Instance | BindingFlags.NonPublic);
-                    var sampleBassType = typeof(SampleChannel).Assembly.GetType("osu.Framework.Audio.Sample.SampleBass");
-                    if (sampleBassType != null)
-                        sample_id_prop = sampleBassType.GetProperty("SampleId", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                    var sampleField = sampleChannelBassType.GetField("sample", BindingFlags.Instance | BindingFlags.NonPublic);
+                    var sampleIdProp = sampleBassType.GetProperty("SampleId", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+
+                    if (sampleField != null && sampleIdProp != null && sampleIdProp.PropertyType == typeof(int))
+                    {
+                        var channelParam = Expression.Parameter(typeof(object), "channel");
+                        var isSampleChannelBass = Expression.TypeIs(channelParam, sampleChannelBassType);
+                        var castedChannel = Expression.Convert(channelParam, sampleChannelBassType);
+                        Expression sampleExpr = Expression.Field(castedChannel, sampleField);
+                        if (sampleField.FieldType != sampleBassType)
+                            sampleExpr = Expression.Convert(sampleExpr, sampleBassType);
+
+                        var sampleVar = Expression.Variable(sampleBassType, "sample");
+                        var assignSample = Expression.Assign(sampleVar, sampleExpr);
+                        var notNull = Expression.NotEqual(sampleVar, Expression.Constant(null, sampleBassType));
+                        var sampleIdExpr = Expression.Property(sampleVar, sampleIdProp);
+
+                        var body = Expression.Condition(
+                            isSampleChannelBass,
+                            Expression.Block(
+                                new[] { sampleVar },
+                                assignSample,
+                                Expression.Condition(notNull, sampleIdExpr, Expression.Constant(0))
+                            ),
+                            Expression.Constant(0)
+                        );
+
+                        sample_id_getter = Expression.Lambda<Func<object, int>>(body, channelParam).Compile();
+                    }
                 }
             }
             catch (Exception ex)
@@ -77,13 +106,15 @@ namespace osu.Game.Rulesets.Replayer.Audio
 
         public static void Start(double startCaptureTime, double playbackRate)
         {
+            ClearCache();
+
             lock (events_lock)
             {
                 events.Clear();
                 CurrentTime = startCaptureTime;
                 StartCaptureTime = startCaptureTime;
                 PlaybackRate = playbackRate > 0 ? playbackRate : 1.0;
-                IsCollecting = true;
+                isCollecting = true;
             }
 
             Logger.Log($"Replayer: OfflineHitsoundCollector started (startCaptureTime={startCaptureTime:N0}ms, rate={playbackRate:N2})",
@@ -92,15 +123,20 @@ namespace osu.Game.Rulesets.Replayer.Audio
 
         public static IReadOnlyList<HitsoundEvent> Stop()
         {
+            List<HitsoundEvent> list;
+
             lock (events_lock)
             {
-                IsCollecting = false;
-                var list = new List<HitsoundEvent>(events);
-                events.Clear();
-                Logger.Log($"Replayer: OfflineHitsoundCollector stopped. Collected {list.Count} hitsound events.",
-                    LoggingTarget.Runtime, LogLevel.Debug);
-                return list;
+                isCollecting = false;
+                list = events;
+                events = new List<HitsoundEvent>(1024);
             }
+
+            ClearCache();
+
+            Logger.Log($"Replayer: OfflineHitsoundCollector stopped. Collected {list.Count} hitsound events.",
+                LoggingTarget.Runtime, LogLevel.Debug);
+            return list;
         }
 
         public static void OnChannelPlay(object channel, bool restart)
@@ -190,27 +226,19 @@ namespace osu.Game.Rulesets.Replayer.Audio
             }
         }
 
-        private static int getSampleId(object channel)
+        internal static int getSampleId(object? channel)
         {
+            if (channel == null || sample_id_getter == null)
+                return 0;
+
             try
             {
-                if (sample_field != null)
-                {
-                    var sampleObj = sample_field.GetValue(channel);
-
-                    if (sampleObj != null && sample_id_prop != null)
-                    {
-                        var idVal = sample_id_prop.GetValue(sampleObj);
-                        if (idVal is int id)
-                            return id;
-                    }
-                }
+                return sample_id_getter(channel);
             }
             catch
             {
+                return 0;
             }
-
-            return 0;
         }
 
         private static CachedSampleData? getOrLoadSampleData(int sampleId)
@@ -218,42 +246,52 @@ namespace osu.Game.Rulesets.Replayer.Audio
             if (sample_cache.TryGetValue(sampleId, out var existing))
                 return existing;
 
-            try
+            lock (sample_load_lock)
             {
-                var info = new SampleInfo();
+                if (sample_cache.TryGetValue(sampleId, out existing))
+                    return existing;
 
-                if (Bass.SampleGetInfo(sampleId, info) && info.Length > 0)
+                try
                 {
-                    byte[] pcm = new byte[info.Length];
+                    var info = new SampleInfo();
 
-                    if (Bass.SampleGetData(sampleId, pcm))
+                    if (Bass.SampleGetInfo(sampleId, info) && info.Length > 0)
                     {
-                        var data = new CachedSampleData
-                        {
-                            SampleRate = info.Frequency > 0 ? info.Frequency : 44100,
-                            Channels = info.Channels > 0 ? info.Channels : 2,
-                            IsFloat = info.Flags.HasFlag(BassFlags.Float),
-                            BitsPerSample = info.Flags.HasFlag(BassFlags.Float) ? 32 : info.Flags.HasFlag(BassFlags.Byte) ? 8 : 16,
-                            PcmBytes = pcm
-                        };
+                        byte[] pcm = new byte[info.Length];
 
-                        sample_cache.TryAdd(sampleId, data);
-                        return data;
+                        if (Bass.SampleGetData(sampleId, pcm))
+                        {
+                            bool isFloat = (info.Flags & BassFlags.Float) != 0;
+                            bool isByte = (info.Flags & BassFlags.Byte) != 0;
+
+                            var data = new CachedSampleData
+                            {
+                                SampleRate = info.Frequency > 0 ? info.Frequency : 44100,
+                                Channels = info.Channels > 0 ? info.Channels : 2,
+                                IsFloat = isFloat,
+                                BitsPerSample = isFloat ? 32 : isByte ? 8 : 16,
+                                PcmBytes = pcm
+                            };
+
+                            sample_cache.TryAdd(sampleId, data);
+                            return data;
+                        }
                     }
                 }
-            }
-            catch (Exception ex)
-            {
-                Logger.Log($"Replayer: Failed to get BASS sample data for sample {sampleId}: {ex.Message}",
-                    LoggingTarget.Runtime, LogLevel.Debug);
-            }
+                catch (Exception ex)
+                {
+                    Logger.Log($"Replayer: Failed to get BASS sample data for sample {sampleId}: {ex.Message}",
+                        LoggingTarget.Runtime, LogLevel.Debug);
+                }
 
-            return null;
+                return null;
+            }
         }
 
         public static void ClearCache()
         {
-            sample_cache.Clear();
+            lock (sample_load_lock)
+                sample_cache.Clear();
         }
     }
 }

@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.InteropServices;
 using osu.Framework.Logging;
+using osu.Game.Rulesets.Replayer.Encoder.Mft;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
 
@@ -8,7 +9,7 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Nvenc
 {
     public sealed unsafe class NvencD3D11Encoder : IVideoEncoder
     {
-        private const int buffer_count = 2;
+        private const int buffer_count = D3D11ColorConverter.BUFFER_COUNT;
 
         private readonly ID3D11Device device;
         private readonly ID3D11DeviceContext context;
@@ -37,14 +38,17 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Nvenc
         private NvencNative.NvEncDestroyEncoderDelegate destroyEncoder = null!;
         private NvencNative.NvEncGetLastErrorStringDelegate getLastError = null!;
 
+        private D3D11ColorConverter? colorConverter;
         private readonly ID3D11Texture2D[] intermediateTextures = new ID3D11Texture2D[buffer_count];
         private readonly IntPtr[] registeredResources = new IntPtr[buffer_count];
         private readonly IntPtr[] bitstreamBuffers = new IntPtr[buffer_count];
+        private readonly bool[] slotInFlight = new bool[buffer_count];
+        private int headSlot;
+        private int inFlightCount;
 
         private uint nvencBufferFormat;
         private bool isDisposed;
         private bool isFlushed;
-        private long lastFrameIndex = -1;
 
         public NvencD3D11Encoder(
             ID3D11Device device,
@@ -208,35 +212,59 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Nvenc
                     Marshal.FreeHGlobal(pEncodeConfig);
                 }
 
-                // Determine matching buffer format for NVENC
-                Format intermediateDxgiFormat;
+                // Prefer D3D11 NV12 color conversion (BT.709 limited) to cut VRAM bandwidth by 2.67x; fall back to 32bpp RGBA/BGRA if unsupported
+                Texture2DDescription texDesc = default;
 
-                if (dxgiFormat == Format.R8G8B8A8_UNorm)
+                try
                 {
-                    intermediateDxgiFormat = Format.R8G8B8A8_UNorm;
-                    nvencBufferFormat = NvencNative.NV_ENC_BUFFER_FORMAT_ABGR;
+                    colorConverter = new D3D11ColorConverter(device, context, width, height, fps);
+                    nvencBufferFormat = NvencNative.NV_ENC_BUFFER_FORMAT_NV12;
                 }
-                else
+                catch (NotSupportedException ex)
                 {
-                    intermediateDxgiFormat = Format.B8G8R8A8_UNorm;
-                    nvencBufferFormat = NvencNative.NV_ENC_BUFFER_FORMAT_ARGB;
-                }
+                    colorConverter?.Dispose();
+                    colorConverter = null;
+                    Logger.Log($"Replayer NVENC: D3D11ColorConverter unavailable ({ex.Message}), falling back to 32bpp texture copy.", LoggingTarget.Runtime, LogLevel.Debug);
 
-                var texDesc = new Texture2DDescription
-                {
-                    Width = (int)width,
-                    Height = (int)height,
-                    MipLevels = 1,
-                    ArraySize = 1,
-                    Format = intermediateDxgiFormat,
-                    SampleDescription = new SampleDescription(1, 0),
-                    Usage = ResourceUsage.Default,
-                    BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource
-                };
+                    Format intermediateDxgiFormat;
+
+                    if (dxgiFormat == Format.R8G8B8A8_UNorm)
+                    {
+                        intermediateDxgiFormat = Format.R8G8B8A8_UNorm;
+                        nvencBufferFormat = NvencNative.NV_ENC_BUFFER_FORMAT_ABGR;
+                    }
+                    else
+                    {
+                        intermediateDxgiFormat = Format.B8G8R8A8_UNorm;
+                        nvencBufferFormat = NvencNative.NV_ENC_BUFFER_FORMAT_ARGB;
+                    }
+
+                    texDesc = new Texture2DDescription
+                    {
+                        Width = (int)width,
+                        Height = (int)height,
+                        MipLevels = 1,
+                        ArraySize = 1,
+                        Format = intermediateDxgiFormat,
+                        SampleDescription = new SampleDescription(1, 0),
+                        Usage = ResourceUsage.Default,
+                        BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource
+                    };
+                }
 
                 for (int i = 0; i < buffer_count; i++)
                 {
-                    intermediateTextures[i] = device.CreateTexture2D(texDesc);
+                    ID3D11Texture2D slotTexture;
+
+                    if (colorConverter != null)
+                    {
+                        slotTexture = colorConverter.GetNV12Texture(i);
+                    }
+                    else
+                    {
+                        intermediateTextures[i] = device.CreateTexture2D(texDesc);
+                        slotTexture = intermediateTextures[i];
+                    }
 
                     var regRes = new NvencNative.NV_ENC_REGISTER_RESOURCE
                     {
@@ -244,7 +272,7 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Nvenc
                         resourceType = NvencNative.NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX,
                         width = width,
                         height = height,
-                        resourceToRegister = intermediateTextures[i].NativePointer,
+                        resourceToRegister = slotTexture.NativePointer,
                         bufferFormat = nvencBufferFormat,
                         bufferUsage = NvencNative.NV_ENC_INPUT_IMAGE
                     };
@@ -302,12 +330,23 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Nvenc
             if (isDisposed || isFlushed || encoder == IntPtr.Zero)
                 return;
 
-            lastFrameIndex = frameIndex;
+            // If all ring slots are in-flight, drain the oldest slot BEFORE writing to its GPU texture / bitstream buffer
+            if (inFlightCount == buffer_count)
+            {
+                if (slotInFlight[headSlot])
+                    drainBitstreamSlot(headSlot);
 
-            int slot = (int)(frameIndex % buffer_count);
+                headSlot = (headSlot + 1) % buffer_count;
+                inFlightCount--;
+            }
 
-            // 1. Direct GPU VRAM DMA Copy
-            context.CopyResource(intermediateTextures[slot], sourceTexture);
+            int slot = (headSlot + inFlightCount) % buffer_count;
+
+            // 1. GPU Color Conversion (NV12) or Direct VRAM Copy (32bpp fallback)
+            if (colorConverter != null)
+                colorConverter.Convert(sourceTexture, slot);
+            else
+                context.CopyResource(intermediateTextures[slot], sourceTexture);
 
             // 2. Map resource to NVENC
             var map = new NvencNative.NV_ENC_MAP_INPUT_RESOURCE
@@ -324,7 +363,7 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Nvenc
                 return;
             }
 
-            // 3. Submit encode picture
+            // 3. Submit encode picture asynchronously without immediate lockBitstream stall
             ulong timestamp100ns = (ulong)(frameIndex * 10_000_000.0 / fps);
             ulong duration100ns = (ulong)(10_000_000.0 / fps);
 
@@ -354,32 +393,8 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Nvenc
                 return;
             }
 
-            // 5. Retrieve encoded bitstream
-            var lockBs = new NvencNative.NV_ENC_LOCK_BITSTREAM
-            {
-                version = NvencNative.NVENCAPI_STRUCT_VERSION(2) | (1u << 31),
-                outputBitstream = bitstreamBuffers[slot]
-            };
-
-            res = lockBitstream(encoder, ref lockBs);
-
-            if (res == NvencNative.NV_ENC_SUCCESS)
-            {
-                try
-                {
-                    if (lockBs.bitstreamSizeInBytes > 0)
-                    {
-                        long fIdx = lockBs.frameIdx;
-                        bool isKey = lockBs.pictureType == NvencNative.NV_ENC_PIC_TYPE_IDR || (fIdx == 0 && lockBs.pictureType == NvencNative.NV_ENC_PIC_TYPE_I);
-                        var span = new ReadOnlySpan<byte>((void*)lockBs.bitstreamBufferPtr, (int)lockBs.bitstreamSizeInBytes);
-                        OnPacketEncoded?.Invoke(span, fIdx, isKey);
-                    }
-                }
-                finally
-                {
-                    unlockBitstream(encoder, bitstreamBuffers[slot]);
-                }
-            }
+            slotInFlight[slot] = true;
+            inFlightCount++;
         }
 
         public void Flush()
@@ -414,54 +429,52 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Nvenc
 
         private void drainBitstreamBuffers()
         {
-            if (encoder == IntPtr.Zero || lastFrameIndex < 0)
+            while (inFlightCount > 0)
+            {
+                if (slotInFlight[headSlot])
+                    drainBitstreamSlot(headSlot);
+
+                headSlot = (headSlot + 1) % buffer_count;
+                inFlightCount--;
+            }
+        }
+
+        private void drainBitstreamSlot(int slot)
+        {
+            slotInFlight[slot] = false;
+
+            if (encoder == IntPtr.Zero || bitstreamBuffers[slot] == IntPtr.Zero)
                 return;
 
-            int startSlot = (int)((lastFrameIndex + 1) % buffer_count);
-            bool frameFound;
-            int maxDrainIterations = buffer_count * 2;
-            int iterations = 0;
-
-            do
+            var lockBs = new NvencNative.NV_ENC_LOCK_BITSTREAM
             {
-                frameFound = false;
+                version = NvencNative.NVENCAPI_STRUCT_VERSION(2) | (1u << 31),
+                outputBitstream = bitstreamBuffers[slot]
+            };
 
-                for (int i = 0; i < buffer_count; i++)
+            int res = lockBitstream(encoder, ref lockBs);
+
+            if (res == NvencNative.NV_ENC_SUCCESS)
+            {
+                try
                 {
-                    int slot = (startSlot + i) % buffer_count;
-                    if (bitstreamBuffers[slot] == IntPtr.Zero)
-                        continue;
-
-                    var lockBs = new NvencNative.NV_ENC_LOCK_BITSTREAM
+                    if (lockBs.bitstreamSizeInBytes > 0)
                     {
-                        version = NvencNative.NVENCAPI_STRUCT_VERSION(2) | (1u << 31),
-                        outputBitstream = bitstreamBuffers[slot]
-                    };
-
-                    int res = lockBitstream(encoder, ref lockBs);
-
-                    if (res == NvencNative.NV_ENC_SUCCESS)
-                    {
-                        try
-                        {
-                            if (lockBs.bitstreamSizeInBytes > 0)
-                            {
-                                frameFound = true;
-                                long fIdx = lockBs.frameIdx;
-                                bool isKey = lockBs.pictureType == NvencNative.NV_ENC_PIC_TYPE_IDR || (fIdx == 0 && lockBs.pictureType == NvencNative.NV_ENC_PIC_TYPE_I);
-                                var span = new ReadOnlySpan<byte>((void*)lockBs.bitstreamBufferPtr, (int)lockBs.bitstreamSizeInBytes);
-                                OnPacketEncoded?.Invoke(span, fIdx, isKey);
-                            }
-                        }
-                        finally
-                        {
-                            unlockBitstream(encoder, bitstreamBuffers[slot]);
-                        }
+                        long fIdx = lockBs.frameIdx;
+                        bool isKey = lockBs.pictureType == NvencNative.NV_ENC_PIC_TYPE_IDR || (fIdx == 0 && lockBs.pictureType == NvencNative.NV_ENC_PIC_TYPE_I);
+                        var span = new ReadOnlySpan<byte>((void*)lockBs.bitstreamBufferPtr, (int)lockBs.bitstreamSizeInBytes);
+                        OnPacketEncoded?.Invoke(span, fIdx, isKey);
                     }
                 }
-
-                iterations++;
-            } while (frameFound && iterations < maxDrainIterations);
+                finally
+                {
+                    unlockBitstream(encoder, bitstreamBuffers[slot]);
+                }
+            }
+            else
+            {
+                Logger.Log($"Replayer NVENC: lockBitstream failed on slot {slot}: {res}, {getLastErrorString()}", LoggingTarget.Runtime, LogLevel.Error);
+            }
         }
 
         private string getLastErrorString()
@@ -491,14 +504,16 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Nvenc
             if (isDisposed)
                 return;
 
-            isDisposed = true;
-
-            if (disposing)
+            try
             {
-                Flush();
+                if (disposing)
+                    Flush();
             }
-
-            releaseResources(disposing);
+            finally
+            {
+                isDisposed = true;
+                releaseResources(disposing);
+            }
         }
 
         ~NvencD3D11Encoder()
@@ -533,6 +548,14 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Nvenc
 
                     intermediateTextures[i] = null!;
                 }
+            }
+
+            if (disposing && colorConverter != null)
+            {
+                try { colorConverter.Dispose(); }
+                catch { }
+
+                colorConverter = null;
             }
 
             if (encoder != IntPtr.Zero && destroyEncoder != null)

@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using osu.Framework.Platform;
 
 namespace osu.Game.Rulesets.Replayer.Patches
@@ -35,15 +36,11 @@ namespace osu.Game.Rulesets.Replayer.Patches
         /// </summary>
         public static Action<GameHost>? OnBeforeSwap
         {
-            get
-            {
-                lock (SwapLock)
-                    return onBeforeSwap;
-            }
+            get => Volatile.Read(ref onBeforeSwap);
             set
             {
                 lock (SwapLock)
-                    onBeforeSwap = value;
+                    Volatile.Write(ref onBeforeSwap, value);
             }
         }
 
@@ -53,13 +50,14 @@ namespace osu.Game.Rulesets.Replayer.Patches
         public static bool IsExecuting => isExecuting;
 
         /// <summary>
-        /// Clears the registered <see cref="OnBeforeSwap"/> callback safely within <see cref="SwapLock"/>.
+        /// Clears the registered <see cref="OnBeforeSwap"/> callback safely within <see cref="SwapLock"/>,
+        /// ensuring any in-flight <see cref="Prefix"/> execution has completed before returning.
         /// </summary>
         public static void ResetAndWait()
         {
             lock (SwapLock)
             {
-                onBeforeSwap = null;
+                Volatile.Write(ref onBeforeSwap, null);
             }
         }
 
@@ -70,6 +68,9 @@ namespace osu.Game.Rulesets.Replayer.Patches
         /// <param name="__instance">The active <see cref="GameHost"/> instance.</param>
         public static void Prefix(GameHost __instance)
         {
+            if (Volatile.Read(ref onBeforeSwap) == null)
+                return;
+
             lock (SwapLock)
             {
                 var action = onBeforeSwap;

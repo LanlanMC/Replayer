@@ -27,7 +27,8 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
         };
 
         private static readonly object extraction_lock = new();
-        private static string? cached_extracted_path;
+        private static volatile string? cached_extracted_path;
+        private static volatile bool dllPathConfigured;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -69,26 +70,41 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
             if (!OperatingSystem.IsWindows())
                 return null;
 
-            if (!string.IsNullOrEmpty(cached_extracted_path) && isCacheValid(cached_extracted_path))
+            string? cached = cached_extracted_path;
+
+            if (!string.IsNullOrEmpty(cached))
             {
-                ConfigureDllSearchPath(cached_extracted_path);
-                return cached_extracted_path;
+                if (!dllPathConfigured)
+                {
+                    ConfigureDllSearchPath(cached);
+                    dllPathConfigured = true;
+                }
+
+                return cached;
             }
 
             lock (extraction_lock)
             {
-                if (!string.IsNullOrEmpty(cached_extracted_path) && isCacheValid(cached_extracted_path))
+                cached = cached_extracted_path;
+
+                if (!string.IsNullOrEmpty(cached))
                 {
-                    ConfigureDllSearchPath(cached_extracted_path);
-                    return cached_extracted_path;
+                    if (!dllPathConfigured)
+                    {
+                        ConfigureDllSearchPath(cached);
+                        dllPathConfigured = true;
+                    }
+
+                    return cached;
                 }
 
                 string targetDir = getTargetExtractionDirectory();
 
                 if (isCacheValid(targetDir))
                 {
-                    cached_extracted_path = targetDir;
                     ConfigureDllSearchPath(targetDir);
+                    dllPathConfigured = true;
+                    cached_extracted_path = targetDir;
                     return targetDir;
                 }
 
@@ -125,8 +141,9 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
                     if (isCacheValid(targetDir))
                     {
                         log($"Replayer: Successfully extracted embedded FFmpeg libraries to '{targetDir}'.", LogLevel.Debug);
-                        cached_extracted_path = targetDir;
                         ConfigureDllSearchPath(targetDir);
+                        dllPathConfigured = true;
+                        cached_extracted_path = targetDir;
                         return targetDir;
                     }
                     else

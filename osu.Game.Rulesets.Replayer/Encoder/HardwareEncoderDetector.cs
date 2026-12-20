@@ -19,22 +19,28 @@ namespace osu.Game.Rulesets.Replayer.Encoder
         private static readonly Guid guid_vendor_id = new Guid("3aecb0cc-035b-4bcc-8185-2b8d551ef3af");
         private static readonly Guid guid_friendly_name = new Guid("314ffbae-5b41-4c95-9c19-4e7d586face3");
 
+        internal static IReadOnlyList<ReplayerEncoderType>? TryGetCachedEncoders() => Volatile.Read(ref cachedEncoders);
+
         public static IReadOnlyList<ReplayerEncoderType> GetAvailableEncoders()
         {
-            if (cachedEncoders != null)
-                return cachedEncoders;
+            var cached = Volatile.Read(ref cachedEncoders);
+            if (cached != null)
+                return cached;
 
             lock (detection_lock)
             {
-                if (cachedEncoders != null)
-                    return cachedEncoders;
+                cached = Volatile.Read(ref cachedEncoders);
+                if (cached != null)
+                    return cached;
 
                 var list = new List<ReplayerEncoderType> { ReplayerEncoderType.Auto };
                 string primaryGpu = getPrimaryGpuName().ToUpperInvariant();
+                bool mfStarted = false;
 
                 try
                 {
                     MediaFactory.MFStartup().CheckError();
+                    mfStarted = true;
 
                     bool hasNvencH264 = false, hasNvencHevc = false, hasNvencAv1 = false;
                     bool hasAmfH264 = false, hasAmfHevc = false, hasAmfAv1 = false;
@@ -43,9 +49,6 @@ namespace osu.Game.Rulesets.Replayer.Encoder
                     probeMftEncoders(VideoFormatGuids.H264, ref hasNvencH264, ref hasAmfH264, ref hasQsvH264);
                     probeMftEncoders(GUID_HEVC, ref hasNvencHevc, ref hasAmfHevc, ref hasQsvHevc);
                     probeMftEncoders(GUID_AV1, ref hasNvencAv1, ref hasAmfAv1, ref hasQsvAv1);
-
-                    try { MediaFactory.MFShutdown(); }
-                    catch { }
 
                     Logger.Log($"Replayer: Primary GPU: '{primaryGpu}' | MFT Hardware Encoders: " +
                                $"NVENC(H264={hasNvencH264}, HEVC={hasNvencHevc}, AV1={hasNvencAv1}) | " +
@@ -69,6 +72,14 @@ namespace osu.Game.Rulesets.Replayer.Encoder
                 {
                     Logger.Log($"Replayer: Error detecting hardware encoders via MFT: {ex.Message}", LoggingTarget.Runtime, LogLevel.Debug);
                 }
+                finally
+                {
+                    if (mfStarted)
+                    {
+                        try { MediaFactory.MFShutdown(); }
+                        catch { }
+                    }
+                }
 
                 if (list.Count == 1)
                 {
@@ -81,8 +92,8 @@ namespace osu.Game.Rulesets.Replayer.Encoder
                         list.Add(ReplayerEncoderType.NvencH264);
                 }
 
-                cachedEncoders = list;
-                return cachedEncoders;
+                Volatile.Write(ref cachedEncoders, list);
+                return list;
             }
         }
 
@@ -108,7 +119,11 @@ namespace osu.Game.Rulesets.Replayer.Encoder
             }
 
             if (count == 0 || ppp == IntPtr.Zero)
+            {
+                if (ppp != IntPtr.Zero)
+                    Marshal.FreeCoTaskMem(ppp);
                 return;
+            }
 
             try
             {
@@ -116,7 +131,12 @@ namespace osu.Game.Rulesets.Replayer.Encoder
 
                 for (int i = 0; i < count; i++)
                 {
-                    var act = new IMFActivate(ptrs[i]);
+                    if (ptrs[i] == IntPtr.Zero)
+                        continue;
+
+                    using var act = new IMFActivate(ptrs[i]);
+                    ptrs[i] = IntPtr.Zero;
+
                     string vendor = "";
                     string name = "";
 
@@ -138,6 +158,19 @@ namespace osu.Game.Rulesets.Replayer.Encoder
             }
             finally
             {
+                IntPtr* ptrs = (IntPtr*)ppp;
+
+                for (int i = 0; i < count; i++)
+                {
+                    if (ptrs[i] != IntPtr.Zero)
+                    {
+                        try { Marshal.Release(ptrs[i]); }
+                        catch { }
+
+                        ptrs[i] = IntPtr.Zero;
+                    }
+                }
+
                 Marshal.FreeCoTaskMem(ppp);
             }
         }

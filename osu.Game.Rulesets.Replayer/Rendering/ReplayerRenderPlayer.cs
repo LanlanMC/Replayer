@@ -7,6 +7,7 @@ using System.Linq;
 using System.Linq.Expressions;
 using System.Reflection;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using osu.Framework.Allocation;
 using osu.Framework.Audio;
@@ -62,6 +63,7 @@ namespace osu.Game.Rulesets.Replayer.Rendering
         internal static readonly Func<object, ID3D11Texture2D?>? GetDeviceTexture = createDeviceTextureAccessor();
 
         private static readonly FieldInfo? game_fps_counter_field = typeof(OsuGame).GetField("fpsCounter", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo? game_osd_field = typeof(OsuGame).GetField("onScreenDisplay", BindingFlags.Instance | BindingFlags.NonPublic);
         private static readonly FieldInfo? game_overlay_content_field = typeof(Framework.Game).GetField("overlayContent", BindingFlags.Instance | BindingFlags.NonPublic);
         private static readonly FieldInfo? hud_main_components_field = typeof(HUDOverlay).GetField("mainComponents", BindingFlags.Instance | BindingFlags.NonPublic);
         private static readonly FieldInfo? hud_ruleset_components_field = typeof(HUDOverlay).GetField("rulesetComponents", BindingFlags.Instance | BindingFlags.NonPublic);
@@ -157,6 +159,7 @@ namespace osu.Game.Rulesets.Replayer.Rendering
         private bool hasCompleted;
         private bool hasExited;
         private bool hasInitializedCaptureTime;
+        private bool showHud;
         private bool hudReady;
         private long? hudWaitStartTimestamp;
         private volatile bool framePendingCapture;
@@ -268,7 +271,7 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                 GameplayClockContainer.Alpha = 1f;
             }
 
-            bool showHud = ReplayerConfig.Get(ReplayerSetting.ShowHUD, true);
+            showHud = ReplayerConfig.Get(ReplayerSetting.ShowHUD, true);
             prepareHud(HUDOverlay, showHud);
 
             applyVisualSettings(true);
@@ -301,7 +304,7 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                 ReplayOverlay.Expire();
             }
 
-            bool showHud = ReplayerConfig.Get(ReplayerSetting.ShowHUD, true);
+            showHud = ReplayerConfig.Get(ReplayerSetting.ShowHUD, true);
             prepareHud(HUDOverlay, showHud);
         }
 
@@ -321,7 +324,7 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                 ReplayOverlay.Expire();
             }
 
-            bool showHud = ReplayerConfig.Get(ReplayerSetting.ShowHUD, true);
+            showHud = ReplayerConfig.Get(ReplayerSetting.ShowHUD, true);
             prepareHud(HUDOverlay, showHud);
 
             IsBreakTime.BindValueChanged(_ => updateBackgroundDim());
@@ -600,7 +603,8 @@ namespace osu.Game.Rulesets.Replayer.Rendering
 
         private void onBeforeSwap(GameHost gameHost)
         {
-            if (!isRecording || pass != RenderPass.Video || videoEncoder == null)
+            var encoder = videoEncoder;
+            if (!isRecording || pass != RenderPass.Video || encoder == null)
                 return;
 
             if (!framePendingCapture)
@@ -619,9 +623,9 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                     {
                         var d3d11Tex = GetDeviceTexture(swapchainTex);
 
-                        if (d3d11Tex != null && videoEncoder != null)
+                        if (d3d11Tex != null)
                         {
-                            videoEncoder.EncodeFrame(d3d11Tex, totalFramesSent);
+                            encoder.EncodeFrame(d3d11Tex, totalFramesSent);
 
                             if (debugLogWriter != null)
                             {
@@ -810,8 +814,6 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                 return;
             }
 
-            bool showHud = ReplayerConfig.Get(ReplayerSetting.ShowHUD, true);
-
             if (pass == RenderPass.Video && offlineClockContainer != null && !offlineClockContainer.IsOffline)
             {
                 startCaptureTime = offlineClockContainer.StartTime;
@@ -901,8 +903,11 @@ namespace osu.Game.Rulesets.Replayer.Rendering
 
             if (pass == RenderPass.Video && !hasCompleted)
             {
-                if (showHud && HUDOverlay != null && HUDOverlay.Alpha < 1f)
-                    prepareHud(HUDOverlay, true);
+                if (showHud && hudReady && HUDOverlay != null && HUDOverlay.Alpha < 1f)
+                {
+                    HUDOverlay.ClearTransforms();
+                    HUDOverlay.Alpha = 1f;
+                }
             }
 
             base.Update();
@@ -987,25 +992,21 @@ namespace osu.Game.Rulesets.Replayer.Rendering
 
             if (pass == RenderPass.Video && !session.RequiresSecondPassForAudio && !options.VideoOnly)
             {
-                synthesizeSinglePassAudio(hitsoundEvents);
+                session.AudioSynthesisTask = Task.Run(() => synthesizeSinglePassAudio(hitsoundEvents));
             }
 
-            var encoder = videoEncoder;
-            var writer = mp4Writer;
-            var recorder = audioRecorder;
             int framesSent = totalFramesSent;
             session.GameplayFramesSent = totalFramesSent;
-            var logWriter = debugLogWriter;
-
-            videoEncoder = null;
-            mp4Writer = null;
-            audioRecorder = null;
-            debugLogWriter = null;
 
             ValidForResume = false;
 
             Schedule(() =>
             {
+                var encoder = Interlocked.Exchange(ref videoEncoder, null);
+                var writer = Interlocked.Exchange(ref mp4Writer, null);
+                var recorder = Interlocked.Exchange(ref audioRecorder, null);
+                var logWriter = Interlocked.Exchange(ref debugLogWriter, null);
+
                 if (!hasExited && this.IsCurrentScreen())
                 {
                     Logger.Log($"Replayer: Gameplay complete. Transitioning to results screen ({pass} pass, duration: {options.ResultsScreenDuration}s)",
@@ -1024,7 +1025,31 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                 }
                 else
                 {
+                    try
+                    {
+                        logWriter?.Flush();
+                        logWriter?.Dispose();
+                    }
+                    catch { }
+
                     session.CloseDebugLog();
+                    OfflineHitsoundCollector.ClearCache();
+
+                    if (encoder != null || writer != null || recorder != null)
+                    {
+                        var cleanupTask = Task.Run(() =>
+                        {
+                            try { encoder?.Dispose(); }
+                            catch { }
+
+                            try { writer?.Dispose(); }
+                            catch { }
+
+                            try { recorder?.Dispose(); }
+                            catch { }
+                        });
+                        session.RegisterPendingCleanup(cleanupTask);
+                    }
                 }
             });
         }
@@ -1049,21 +1074,20 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                 FrameStabilityHelper.IsOfflineRendering = false;
                 GameHostSwapPatch.ResetAndWait();
 
+                var encoder = Interlocked.Exchange(ref videoEncoder, null);
+                var writer = Interlocked.Exchange(ref mp4Writer, null);
+
                 var hitsoundEvents = OfflineHitsoundCollector.IsCollecting
                     ? OfflineHitsoundCollector.Stop()
                     : null;
 
-                Task.Run(() =>
+                var completionTask = Task.Run(() =>
                 {
                     try
                     {
-                        lock (GameHostSwapPatch.SwapLock)
-                        {
-                            videoEncoder?.Dispose();
-                            videoEncoder = null;
-                            mp4Writer?.Dispose();
-                            mp4Writer = null;
-                        }
+                        encoder?.Flush();
+                        encoder?.Dispose();
+                        writer?.Dispose();
 
                         synthesizeSinglePassAudio(hitsoundEvents);
 
@@ -1086,27 +1110,30 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                         }
                     });
                 });
+
+                session.RegisterPendingCleanup(completionTask);
             }
             else
             {
-                Task.Run(async () =>
+                var recorder = Interlocked.Exchange(ref audioRecorder, null);
+
+                var completionTask = Task.Run(async () =>
                 {
                     try
                     {
-                        if (audioRecorder != null)
+                        if (recorder != null)
                         {
-                            await audioRecorder.StopAsync().ConfigureAwait(false);
+                            await recorder.StopAsync().ConfigureAwait(false);
 
-                            if (audioRecorder.BytesRecorded > 44)
+                            if (recorder.BytesRecorded > 44)
                             {
                                 session.AudioPassCompleted = true;
                                 Logger.Log(
-                                    $"Replayer: Audio pass completed. Temp audio saved: {session.TempAudioPath} ({audioRecorder.BytesRecorded} bytes)",
+                                    $"Replayer: Audio pass completed. Temp audio saved: {session.TempAudioPath} ({recorder.BytesRecorded} bytes)",
                                     LoggingTarget.Runtime, LogLevel.Debug);
                             }
 
-                            audioRecorder.Dispose();
-                            audioRecorder = null;
+                            recorder.Dispose();
                         }
                     }
                     catch (Exception ex)
@@ -1125,6 +1152,8 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                         }
                     });
                 });
+
+                session.RegisterPendingCleanup(completionTask);
             }
         }
 
@@ -1135,6 +1164,20 @@ namespace osu.Game.Rulesets.Replayer.Rendering
 
             try
             {
+                var extractionTask = session.AudioExtractionTask;
+
+                if (extractionTask != null)
+                {
+                    try
+                    {
+                        extractionTask.GetAwaiter().GetResult();
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Log($"Replayer: Background audio extraction task failed: {ex.Message}", LoggingTarget.Runtime, LogLevel.Debug);
+                    }
+                }
+
                 string? rawAudioPath = options.AudioFilePath;
 
                 if (string.IsNullOrEmpty(rawAudioPath) || !File.Exists(rawAudioPath))
@@ -1193,6 +1236,10 @@ namespace osu.Game.Rulesets.Replayer.Rendering
             {
                 Logger.Log($"Replayer: Error during single-pass audio synthesis: {ex.Message}", LoggingTarget.Runtime, LogLevel.Error);
             }
+            finally
+            {
+                OfflineHitsoundCollector.ClearCache();
+            }
         }
 
         private void abortRender(bool requestExit = true)
@@ -1200,21 +1247,11 @@ namespace osu.Game.Rulesets.Replayer.Rendering
             if (hasCompleted && !isRecording)
                 return;
 
+            if (OfflineHitsoundCollector.IsCollecting)
+                OfflineHitsoundCollector.Stop();
+
+            OfflineHitsoundCollector.ClearCache();
             closeDebugLog();
-
-            if (options.Debug && !string.IsNullOrEmpty(options.OutputPath))
-            {
-                try
-                {
-                    string logPath = Path.ChangeExtension(options.OutputPath, ".log");
-
-                    if (File.Exists(logPath))
-                        File.Delete(logPath);
-                }
-                catch
-                {
-                }
-            }
 
             session.Aborted = true;
             isRecording = false;
@@ -1227,26 +1264,8 @@ namespace osu.Game.Rulesets.Replayer.Rendering
             FrameStabilityHelper.IsOfflineRendering = false;
             CursorTrailPatch.VideoClock = null;
             cursorVideoClock = null;
-            GameHostSwapPatch.ResetAndWait();
 
-            try
-            {
-                lock (GameHostSwapPatch.SwapLock)
-                {
-                    videoEncoder?.Dispose();
-                    videoEncoder = null;
-                    mp4Writer?.Dispose();
-                    mp4Writer = null;
-                }
-            }
-            catch { }
-
-            try
-            {
-                audioRecorder?.Dispose();
-                audioRecorder = null;
-            }
-            catch { }
+            detachAndDisposeResourcesAsync(deleteAbortedLog: true);
 
             if (requestExit && !hasExited)
                 Schedule(() =>
@@ -1261,40 +1280,77 @@ namespace osu.Game.Rulesets.Replayer.Rendering
 
         public override bool OnExiting(ScreenExitEvent e)
         {
+            hasExited = true;
             restoreExecutionMode();
             restoreFpsDisplay();
             restoreVisualSettings();
             FrameStabilityHelper.IsOfflineRendering = false;
             CursorTrailPatch.VideoClock = null;
             cursorVideoClock = null;
-            GameHostSwapPatch.ResetAndWait();
             abortRender(false);
             return base.OnExiting(e);
         }
 
         protected override void Dispose(bool isDisposing)
         {
-            if (OfflineHitsoundCollector.IsCollecting)
-                OfflineHitsoundCollector.Stop();
-
-            closeDebugLog();
-            restoreExecutionMode();
-            restoreFpsDisplay();
-            restoreVisualSettings();
-            FrameStabilityHelper.IsOfflineRendering = false;
-            CursorTrailPatch.VideoClock = null;
-            cursorVideoClock = null;
-            GameHostSwapPatch.ResetAndWait();
-
-            try
+            if (isDisposing)
             {
-                audioRecorder?.Dispose();
-                audioRecorder = null;
+                if (OfflineHitsoundCollector.IsCollecting)
+                    OfflineHitsoundCollector.Stop();
+
+                OfflineHitsoundCollector.ClearCache();
+                closeDebugLog();
+                restoreExecutionMode();
+                restoreFpsDisplay();
+                restoreVisualSettings();
+                FrameStabilityHelper.IsOfflineRendering = false;
+                CursorTrailPatch.VideoClock = null;
+                cursorVideoClock = null;
+                abortRender(false);
+                detachAndDisposeResourcesAsync();
             }
-            catch { }
 
             base.Dispose(isDisposing);
-            abortRender(false);
+        }
+
+        private void detachAndDisposeResourcesAsync(bool deleteAbortedLog = false)
+        {
+            GameHostSwapPatch.ResetAndWait();
+
+            var encoder = Interlocked.Exchange(ref videoEncoder, null);
+            var writer = Interlocked.Exchange(ref mp4Writer, null);
+            var recorder = Interlocked.Exchange(ref audioRecorder, null);
+
+            string? logPathToDelete = deleteAbortedLog && options.Debug && !string.IsNullOrEmpty(options.OutputPath)
+                ? Path.ChangeExtension(options.OutputPath, ".log")
+                : null;
+
+            if (encoder == null && writer == null && recorder == null && string.IsNullOrEmpty(logPathToDelete))
+                return;
+
+            var cleanupTask = Task.Run(() =>
+            {
+                if (!string.IsNullOrEmpty(logPathToDelete))
+                {
+                    try
+                    {
+                        if (File.Exists(logPathToDelete))
+                            File.Delete(logPathToDelete);
+                    }
+                    catch { }
+                }
+
+                try { encoder?.Dispose(); }
+                catch { }
+
+                try { writer?.Dispose(); }
+                catch { }
+
+                try { recorder?.Dispose(); }
+                catch { }
+            });
+
+            session.RegisterPendingCleanup(cleanupTask);
         }
 
         private void closeDebugLog()
@@ -1586,7 +1642,7 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                 {
                     addHiddenFpsDrawable(game_fps_counter_field?.GetValue(game) as Drawable);
 
-                    var osd = onScreenDisplay ?? typeof(OsuGame).GetField("onScreenDisplay", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(game) as Drawable;
+                    var osd = onScreenDisplay ?? game_osd_field?.GetValue(game) as Drawable;
                     addHiddenFpsDrawable(osd);
 
                     var overlayContent = game_overlay_content_field?.GetValue(game) as Container;
@@ -1609,7 +1665,7 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                                 addHiddenFpsDrawable(d);
                         }
 
-                        var osd = onScreenDisplay ?? typeof(OsuGame).GetField("onScreenDisplay", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(root) as Drawable;
+                        var osd = onScreenDisplay ?? game_osd_field?.GetValue(root) as Drawable;
 
                         if (osd != null)
                             addHiddenFpsDrawable(osd);

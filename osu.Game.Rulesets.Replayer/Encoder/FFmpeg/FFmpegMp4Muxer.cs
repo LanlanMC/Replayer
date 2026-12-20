@@ -137,7 +137,13 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
                     }
                     catch
                     {
-                        File.Copy(videoMp4Path, options.OutputPath, true);
+                        const int copy_buffer_size = 1024 * 1024;
+
+                        using (var src = new FileStream(videoMp4Path, FileMode.Open, FileAccess.Read, FileShare.Read, copy_buffer_size, FileOptions.SequentialScan))
+                        using (var dst = new FileStream(options.OutputPath, FileMode.Create, FileAccess.Write, FileShare.None, copy_buffer_size))
+                        {
+                            src.CopyTo(dst, copy_buffer_size);
+                        }
 
                         try { File.Delete(videoMp4Path); }
                         catch { }
@@ -188,6 +194,7 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
             AVFormatContext* inAudioCtx = null;
             AVFormatContext* outCtx = null;
             AVCodecContext* aacCtx = null;
+            CustomAvioStream? inVideoAvio = null;
 
             VideoPacketFeeder? videoFeeder = null;
             AVPacket* audioOutPkt = null;
@@ -197,6 +204,14 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
 
             try
             {
+                inVideoAvio = CustomAvioStream.OpenRead(videoInPath, CustomAvioStream.DEFAULT_BUFFER_SIZE);
+                inVideoCtx = ffmpeg.avformat_alloc_context();
+                if (inVideoCtx == null)
+                    throw new InvalidOperationException("avformat_alloc_context failed for input video.");
+
+                inVideoCtx->pb = inVideoAvio.Context;
+                inVideoCtx->flags |= ffmpeg.AVFMT_FLAG_CUSTOM_IO;
+
                 int res = ffmpeg.avformat_open_input(&inVideoCtx, videoInPath, null, null);
                 if (res < 0)
                     throw new InvalidOperationException($"avformat_open_input failed on video '{videoInPath}': {res} ({GetFFmpegErrorMessage(res)})");
@@ -249,9 +264,6 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
                     ? inSampleRate
                     : 44100;
                 const int out_channels = 2;
-
-                ffmpeg.avformat_close_input(&inAudioCtx);
-                inAudioCtx = null;
 
                 AVFormatContext* tempOutCtx = null;
                 res = ffmpeg.avformat_alloc_output_context2(&tempOutCtx, null, "mp4", outputMp4Path);
@@ -338,7 +350,6 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
                 ffmpeg.av_frame_get_buffer(aacFrame, 0);
 
                 long audioPts = 0;
-                var pcmBuffer = new float[out_channels, frameSize];
                 int bufferedSamples = 0;
 
                 double estimatedDurationSec = videoFeeder.MaxDurationSeconds > 0
@@ -368,9 +379,9 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
                     ? (long)Math.Round(options.GameplayDurationSeconds * aacCtx->sample_rate)
                     : -1;
 
-                // 1. Append gameplay audio (interleaved with video)
-                appendAudioFile(audioInPath, aacCtx, outCtx, outAudioStream, aacFrame, audioOutPkt, pcmBuffer, ref bufferedSamples, frameSize, out_channels, ref audioPts, gameplayTargetSamples, true,
-                    options, videoFeeder, reportMuxProgress);
+                // 1. Append gameplay audio (reusing already-opened inAudioCtx, interleaved with video)
+                appendAudioFile(audioInPath, aacCtx, outCtx, outAudioStream, aacFrame, audioOutPkt, ref bufferedSamples, frameSize, out_channels, ref audioPts, gameplayTargetSamples, true,
+                    options, videoFeeder, reportMuxProgress, inAudioCtx, inAudioStreamIdx);
 
                 // 2. Append results screen audio if present
                 if (!string.IsNullOrEmpty(options.ResultsAudioPath) && File.Exists(options.ResultsAudioPath))
@@ -378,7 +389,7 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
                     Logger.Log($"Replayer Muxer: Appending results audio '{options.ResultsAudioPath}' starting at PTS sample {audioPts + bufferedSamples}",
                         LoggingTarget.Runtime, LogLevel.Debug);
 
-                    appendAudioFile(options.ResultsAudioPath, aacCtx, outCtx, outAudioStream, aacFrame, audioOutPkt, pcmBuffer, ref bufferedSamples, frameSize, out_channels, ref audioPts, -1, false,
+                    appendAudioFile(options.ResultsAudioPath, aacCtx, outCtx, outAudioStream, aacFrame, audioOutPkt, ref bufferedSamples, frameSize, out_channels, ref audioPts, -1, false,
                         options, videoFeeder, reportMuxProgress);
                 }
 
@@ -386,10 +397,11 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
                 if (videoFeeder.MaxDurationSeconds > 0)
                 {
                     long targetSamples = (long)Math.Round(videoFeeder.MaxDurationSeconds * aacCtx->sample_rate);
+                    long padSamples = targetSamples - (audioPts + bufferedSamples);
 
-                    while (audioPts + bufferedSamples < targetSamples)
+                    if (padSamples > 0)
                     {
-                        appendSample(0f, 0f, pcmBuffer, ref bufferedSamples, frameSize, out_channels, aacCtx, outCtx, outAudioStream, aacFrame, audioOutPkt, ref audioPts, videoFeeder,
+                        appendSilence(padSamples, aacCtx, outCtx, outAudioStream, aacFrame, audioOutPkt, ref bufferedSamples, frameSize, out_channels, ref audioPts, videoFeeder,
                             reportMuxProgress);
                     }
                 }
@@ -397,7 +409,7 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
                 // 4. Flush remaining audio in buffer
                 if (bufferedSamples > 0)
                 {
-                    sendAacFrame(aacCtx, outCtx, outAudioStream, aacFrame, audioOutPkt, pcmBuffer, bufferedSamples, frameSize, out_channels, ref audioPts, videoFeeder, reportMuxProgress);
+                    sendAacFrame(aacCtx, outCtx, outAudioStream, aacFrame, audioOutPkt, bufferedSamples, frameSize, out_channels, ref audioPts, videoFeeder, reportMuxProgress);
                     bufferedSamples = 0;
                 }
 
@@ -479,6 +491,12 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
                 {
                     ffmpeg.avformat_close_input(&inVideoCtx);
                     inVideoCtx = null;
+                }
+
+                if (inVideoAvio != null)
+                {
+                    inVideoAvio.Dispose(flush: false);
+                    inVideoAvio = null;
                 }
 
                 if (inAudioCtx != null)
@@ -586,7 +604,6 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
             AVStream* outAudioStream,
             AVFrame* aacFrame,
             AVPacket* audioOutPkt,
-            float[,] pcmBuffer,
             ref int bufferedSamples,
             int frameSize,
             int outChannels,
@@ -595,12 +612,14 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
             bool applyLeadIn,
             VideoEncoderOptions options,
             VideoPacketFeeder videoFeeder,
-            Action<long>? onAudioPtsProgress = null)
+            Action<long>? onAudioPtsProgress = null,
+            AVFormatContext* preOpenedCtx = null,
+            int preOpenedStreamIdx = -1)
         {
-            if (string.IsNullOrEmpty(audioPath) || !File.Exists(audioPath))
+            if (preOpenedCtx == null && (string.IsNullOrEmpty(audioPath) || !File.Exists(audioPath)))
                 return;
 
-            AVFormatContext* inAudioCtx = null;
+            AVFormatContext* inAudioCtx = preOpenedCtx;
             AVCodecContext* decCtx = null;
             SwrContext* swrCtx = null;
             AVPacket* audioInPkt = null;
@@ -616,37 +635,41 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
 
             try
             {
-                int res = ffmpeg.avformat_open_input(&inAudioCtx, audioPath, null, null);
+                int inAudioStreamIdx = preOpenedStreamIdx;
+                int res;
 
-                if (res < 0)
+                if (inAudioCtx == null)
                 {
-                    Logger.Log($"Replayer Muxer: Failed to open audio input '{audioPath}': {res} ({GetFFmpegErrorMessage(res)})", LoggingTarget.Runtime, LogLevel.Error);
-                    return;
-                }
+                    res = ffmpeg.avformat_open_input(&inAudioCtx, audioPath, null, null);
 
-                res = ffmpeg.avformat_find_stream_info(inAudioCtx, null);
-
-                if (res < 0 || inAudioCtx->nb_streams == 0)
-                {
-                    Logger.Log($"Replayer Muxer: Failed to find stream info in '{audioPath}'", LoggingTarget.Runtime, LogLevel.Error);
-                    return;
-                }
-
-                int inAudioStreamIdx = -1;
-
-                for (int i = 0; i < inAudioCtx->nb_streams; i++)
-                {
-                    if (inAudioCtx->streams[i]->codecpar->codec_type == AVMediaType.AVMEDIA_TYPE_AUDIO)
+                    if (res < 0)
                     {
-                        inAudioStreamIdx = i;
-                        break;
+                        Logger.Log($"Replayer Muxer: Failed to open audio input '{audioPath}': {res} ({GetFFmpegErrorMessage(res)})", LoggingTarget.Runtime, LogLevel.Error);
+                        return;
                     }
-                }
 
-                if (inAudioStreamIdx < 0)
-                {
-                    Logger.Log($"Replayer Muxer: No audio stream found in '{audioPath}'", LoggingTarget.Runtime, LogLevel.Error);
-                    return;
+                    res = ffmpeg.avformat_find_stream_info(inAudioCtx, null);
+
+                    if (res < 0 || inAudioCtx->nb_streams == 0)
+                    {
+                        Logger.Log($"Replayer Muxer: Failed to find stream info in '{audioPath}'", LoggingTarget.Runtime, LogLevel.Error);
+                        return;
+                    }
+
+                    for (int i = 0; i < inAudioCtx->nb_streams; i++)
+                    {
+                        if (inAudioCtx->streams[i]->codecpar->codec_type == AVMediaType.AVMEDIA_TYPE_AUDIO)
+                        {
+                            inAudioStreamIdx = i;
+                            break;
+                        }
+                    }
+
+                    if (inAudioStreamIdx < 0)
+                    {
+                        Logger.Log($"Replayer Muxer: No audio stream found in '{audioPath}'", LoggingTarget.Runtime, LogLevel.Error);
+                        return;
+                    }
                 }
 
                 var inAudioPar = inAudioCtx->streams[inAudioStreamIdx]->codecpar;
@@ -713,39 +736,16 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
                 {
                     double effectiveRate = Math.Max(0.01, options.AudioPlaybackRate);
                     double leadInRealSeconds = -options.StartCaptureTime / (1000.0 * effectiveRate);
-                    int leadInSamples = (int)Math.Round(leadInRealSeconds * aacCtx->sample_rate);
+                    long leadInSamples = (long)Math.Round(leadInRealSeconds * aacCtx->sample_rate);
 
-                    for (int i = 0; i < leadInSamples; i++)
+                    if (maxTargetSamples > 0)
+                        leadInSamples = Math.Min(leadInSamples, Math.Max(0, maxTargetSamples - (localAudioPts + localBufferedSamples)));
+
+                    if (leadInSamples > 0)
                     {
-                        if (maxTargetSamples > 0 && localAudioPts + localBufferedSamples >= maxTargetSamples)
-                            break;
-
-                        appendSample(0f, 0f, pcmBuffer, ref localBufferedSamples, frameSize, outChannels, aacCtx, outCtx, outAudioStream, aacFrame, audioOutPkt, ref localAudioPts, videoFeeder,
+                        appendSilence(leadInSamples, aacCtx, outCtx, outAudioStream, aacFrame, audioOutPkt, ref localBufferedSamples, frameSize, outChannels, ref localAudioPts, videoFeeder,
                             onAudioPtsProgress);
                     }
-                }
-
-                void feedSample(float l, float r)
-                {
-                    if (maxTargetSamples > 0)
-                    {
-                        long currentTotal = localAudioPts + localBufferedSamples;
-                        if (currentTotal >= maxTargetSamples)
-                            return;
-
-                        const int fade_samples = 512;
-                        long remaining = maxTargetSamples - currentTotal;
-
-                        if (remaining < fade_samples)
-                        {
-                            float fade = (float)remaining / fade_samples;
-                            l *= fade;
-                            r *= fade;
-                        }
-                    }
-
-                    appendSample(l, r, pcmBuffer, ref localBufferedSamples, frameSize, outChannels, aacCtx, outCtx, outAudioStream, aacFrame, audioOutPkt, ref localAudioPts, videoFeeder,
-                        onAudioPtsProgress);
                 }
 
                 if (decCtx != null && swrCtx != null)
@@ -758,7 +758,7 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
                     ffmpeg.av_channel_layout_default(&swrFrame->ch_layout, outChannels);
                     ffmpeg.av_frame_get_buffer(swrFrame, 0);
 
-                    bool keepReading = true;
+                    bool keepReading = maxTargetSamples <= 0 || localAudioPts + localBufferedSamples < maxTargetSamples;
 
                     while (keepReading && ffmpeg.av_read_frame(inAudioCtx, audioInPkt) >= 0)
                     {
@@ -771,21 +771,23 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
                                 ffmpeg.av_frame_make_writable(swrFrame);
                                 int outSamples = ffmpeg.swr_convert(swrCtx, swrFrame->extended_data, swr_frame_size, decFrame->extended_data, decFrame->nb_samples);
 
-                                if (outSamples > 0)
+                                while (outSamples > 0)
                                 {
                                     float* l = (float*)swrFrame->data[0];
                                     float* r = outChannels > 1 ? (float*)swrFrame->data[1] : l;
 
-                                    for (int s = 0; s < outSamples; s++)
+                                    if (!appendPlanarBlock(l, r, outSamples, maxTargetSamples, aacCtx, outCtx, outAudioStream, aacFrame, audioOutPkt, ref localBufferedSamples, frameSize, outChannels,
+                                            ref localAudioPts, videoFeeder, onAudioPtsProgress))
                                     {
-                                        if (maxTargetSamples > 0 && audioPts + bufferedSamples >= maxTargetSamples)
-                                        {
-                                            keepReading = false;
-                                            break;
-                                        }
-
-                                        feedSample(l[s], r[s]);
+                                        keepReading = false;
+                                        break;
                                     }
+
+                                    if (outSamples < swr_frame_size)
+                                        break;
+
+                                    ffmpeg.av_frame_make_writable(swrFrame);
+                                    outSamples = ffmpeg.swr_convert(swrCtx, swrFrame->extended_data, swr_frame_size, null, 0);
                                 }
                             }
                         }
@@ -803,21 +805,23 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
                             ffmpeg.av_frame_make_writable(swrFrame);
                             int outSamples = ffmpeg.swr_convert(swrCtx, swrFrame->extended_data, swr_frame_size, decFrame->extended_data, decFrame->nb_samples);
 
-                            if (outSamples > 0)
+                            while (outSamples > 0)
                             {
                                 float* l = (float*)swrFrame->data[0];
                                 float* r = outChannels > 1 ? (float*)swrFrame->data[1] : l;
 
-                                for (int s = 0; s < outSamples; s++)
+                                if (!appendPlanarBlock(l, r, outSamples, maxTargetSamples, aacCtx, outCtx, outAudioStream, aacFrame, audioOutPkt, ref localBufferedSamples, frameSize, outChannels,
+                                        ref localAudioPts, videoFeeder, onAudioPtsProgress))
                                 {
-                                    if (maxTargetSamples > 0 && audioPts + bufferedSamples >= maxTargetSamples)
-                                    {
-                                        keepReading = false;
-                                        break;
-                                    }
-
-                                    feedSample(l[s], r[s]);
+                                    keepReading = false;
+                                    break;
                                 }
+
+                                if (outSamples < swr_frame_size)
+                                    break;
+
+                                ffmpeg.av_frame_make_writable(swrFrame);
+                                outSamples = ffmpeg.swr_convert(swrCtx, swrFrame->extended_data, swr_frame_size, null, 0);
                             }
                         }
                     }
@@ -832,15 +836,11 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
                             float* l = (float*)swrFrame->data[0];
                             float* r = outChannels > 1 ? (float*)swrFrame->data[1] : l;
 
-                            for (int s = 0; s < flushSamples; s++)
+                            if (!appendPlanarBlock(l, r, flushSamples, maxTargetSamples, aacCtx, outCtx, outAudioStream, aacFrame, audioOutPkt, ref localBufferedSamples, frameSize, outChannels,
+                                    ref localAudioPts, videoFeeder, onAudioPtsProgress))
                             {
-                                if (maxTargetSamples > 0 && audioPts + bufferedSamples >= maxTargetSamples)
-                                {
-                                    keepReading = false;
-                                    break;
-                                }
-
-                                feedSample(l[s], r[s]);
+                                keepReading = false;
+                                break;
                             }
                         }
                     }
@@ -853,7 +853,7 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
                 else
                 {
                     // Fallback for raw 16-bit PCM WAV (if native decoder unavailable)
-                    bool keepReading = true;
+                    bool keepReading = maxTargetSamples <= 0 || localAudioPts + localBufferedSamples < maxTargetSamples;
 
                     while (keepReading && ffmpeg.av_read_frame(inAudioCtx, audioInPkt) >= 0)
                     {
@@ -862,17 +862,10 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
                             short* pcm16 = (short*)audioInPkt->data;
                             int totalSamplesInPacket = audioInPkt->size / (inChannels * sizeof(short));
 
-                            for (int i = 0; i < totalSamplesInPacket; i++)
+                            if (!appendPcm16Block(pcm16, inChannels, totalSamplesInPacket, maxTargetSamples, aacCtx, outCtx, outAudioStream, aacFrame, audioOutPkt, ref localBufferedSamples, frameSize,
+                                    outChannels, ref localAudioPts, videoFeeder, onAudioPtsProgress))
                             {
-                                if (maxTargetSamples > 0 && localAudioPts + localBufferedSamples >= maxTargetSamples)
-                                {
-                                    keepReading = false;
-                                    break;
-                                }
-
-                                float l = pcm16[i * inChannels] / 32768.0f;
-                                float r = inChannels > 1 ? pcm16[i * inChannels + 1] / 32768.0f : l;
-                                feedSample(l, r);
+                                keepReading = false;
                             }
                         }
 
@@ -883,9 +876,11 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
                 // Pad silence up to maxTargetSamples if input stream ended early
                 if (maxTargetSamples > 0)
                 {
-                    while (localAudioPts + localBufferedSamples < maxTargetSamples)
+                    long padSamples = maxTargetSamples - (localAudioPts + localBufferedSamples);
+
+                    if (padSamples > 0)
                     {
-                        appendSample(0f, 0f, pcmBuffer, ref localBufferedSamples, frameSize, outChannels, aacCtx, outCtx, outAudioStream, aacFrame, audioOutPkt, ref localAudioPts, videoFeeder,
+                        appendSilence(padSamples, aacCtx, outCtx, outAudioStream, aacFrame, audioOutPkt, ref localBufferedSamples, frameSize, outChannels, ref localAudioPts, videoFeeder,
                             onAudioPtsProgress);
                     }
                 }
@@ -911,7 +906,7 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
                     ffmpeg.swr_free(&swrCtx);
                 if (decCtx != null)
                     ffmpeg.avcodec_free_context(&decCtx);
-                if (inAudioCtx != null)
+                if (preOpenedCtx == null && inAudioCtx != null)
                     ffmpeg.avformat_close_input(&inAudioCtx);
             }
         }
@@ -932,7 +927,6 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
             AVStream* outAudioStream,
             AVFrame* aacFrame,
             AVPacket* audioOutPkt,
-            float[,] pcmBuffer,
             int count,
             int frameSize,
             int outChannels,
@@ -942,13 +936,10 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
         {
             if (count <= 0) return;
 
-            ffmpeg.av_frame_make_writable(aacFrame);
-
-            for (int ch = 0; ch < outChannels; ch++)
+            if (count < frameSize)
             {
-                float* channelPtr = (float*)aacFrame->data[(uint)ch];
-                for (int s = 0; s < frameSize; s++)
-                    channelPtr[s] = s < count ? pcmBuffer[ch, s] : 0f;
+                for (int ch = 0; ch < outChannels; ch++)
+                    new Span<float>((float*)aacFrame->data[(uint)ch] + count, frameSize - count).Clear();
             }
 
             aacFrame->pts = audioPts;
@@ -971,31 +962,379 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
             }
         }
 
-        private static void appendSample(
-            float left,
-            float right,
-            float[,] pcmBuffer,
-            ref int bufferedSamples,
-            int frameSize,
-            int outChannels,
+        private static void appendSilence(
+            long countToAppend,
             AVCodecContext* aacCtx,
             AVFormatContext* outCtx,
             AVStream* outAudioStream,
             AVFrame* aacFrame,
             AVPacket* audioOutPkt,
+            ref int bufferedSamples,
+            int frameSize,
+            int outChannels,
             ref long audioPts,
             VideoPacketFeeder videoFeeder,
             Action<long>? onAudioPtsProgress = null)
         {
-            pcmBuffer[0, bufferedSamples] = left;
-            pcmBuffer[1, bufferedSamples] = right;
-            bufferedSamples++;
-
-            if (bufferedSamples == frameSize)
+            while (countToAppend > 0)
             {
-                sendAacFrame(aacCtx, outCtx, outAudioStream, aacFrame, audioOutPkt, pcmBuffer, frameSize, frameSize, outChannels, ref audioPts, videoFeeder, onAudioPtsProgress);
-                bufferedSamples = 0;
+                if (bufferedSamples == 0)
+                    ffmpeg.av_frame_make_writable(aacFrame);
+
+                int space = frameSize - bufferedSamples;
+                int chunk = (int)Math.Min(countToAppend, space);
+
+                for (int ch = 0; ch < outChannels; ch++)
+                    new Span<float>((float*)aacFrame->data[(uint)ch] + bufferedSamples, chunk).Clear();
+
+                bufferedSamples += chunk;
+                countToAppend -= chunk;
+
+                if (bufferedSamples == frameSize)
+                {
+                    sendAacFrame(aacCtx, outCtx, outAudioStream, aacFrame, audioOutPkt, frameSize, frameSize, outChannels, ref audioPts, videoFeeder, onAudioPtsProgress);
+                    bufferedSamples = 0;
+                }
             }
+        }
+
+        private static bool appendPlanarBlock(
+            float* srcL,
+            float* srcR,
+            int sampleCount,
+            long maxTargetSamples,
+            AVCodecContext* aacCtx,
+            AVFormatContext* outCtx,
+            AVStream* outAudioStream,
+            AVFrame* aacFrame,
+            AVPacket* audioOutPkt,
+            ref int bufferedSamples,
+            int frameSize,
+            int outChannels,
+            ref long audioPts,
+            VideoPacketFeeder videoFeeder,
+            Action<long>? onAudioPtsProgress = null)
+        {
+            if (sampleCount <= 0)
+                return maxTargetSamples <= 0 || audioPts + bufferedSamples < maxTargetSamples;
+
+            int toCopy = sampleCount;
+
+            if (maxTargetSamples > 0)
+            {
+                long available = maxTargetSamples - (audioPts + bufferedSamples);
+                if (available <= 0)
+                    return false;
+
+                if (toCopy > available)
+                    toCopy = (int)available;
+            }
+
+            const int fade_samples = 512;
+            int srcOffset = 0;
+
+            while (toCopy > 0)
+            {
+                if (bufferedSamples == 0)
+                    ffmpeg.av_frame_make_writable(aacFrame);
+
+                int space = frameSize - bufferedSamples;
+                int chunk = Math.Min(toCopy, space);
+
+                float* dstL = (float*)aacFrame->data[0] + bufferedSamples;
+                new ReadOnlySpan<float>(srcL + srcOffset, chunk).CopyTo(new Span<float>(dstL, chunk));
+
+                float* dstR = outChannels > 1 ? (float*)aacFrame->data[1] + bufferedSamples : null;
+                if (dstR != null)
+                    new ReadOnlySpan<float>(srcR + srcOffset, chunk).CopyTo(new Span<float>(dstR, chunk));
+
+                if (maxTargetSamples > 0)
+                {
+                    long chunkStartTotal = audioPts + bufferedSamples;
+                    long fadeStartTotal = maxTargetSamples - fade_samples;
+
+                    if (chunkStartTotal + chunk > fadeStartTotal)
+                    {
+                        long remainingAtChunkStart = maxTargetSamples - chunkStartTotal;
+                        int startIdx = remainingAtChunkStart > fade_samples ? (int)(remainingAtChunkStart - fade_samples) : 0;
+
+                        for (int i = startIdx; i < chunk; i++)
+                        {
+                            long remaining = maxTargetSamples - (chunkStartTotal + i);
+                            float fade = (float)remaining / fade_samples;
+                            dstL[i] *= fade;
+                            if (dstR != null)
+                                dstR[i] *= fade;
+                        }
+                    }
+                }
+
+                srcOffset += chunk;
+                toCopy -= chunk;
+                bufferedSamples += chunk;
+
+                if (bufferedSamples == frameSize)
+                {
+                    sendAacFrame(aacCtx, outCtx, outAudioStream, aacFrame, audioOutPkt, frameSize, frameSize, outChannels, ref audioPts, videoFeeder, onAudioPtsProgress);
+                    bufferedSamples = 0;
+                }
+            }
+
+            return maxTargetSamples <= 0 || audioPts + bufferedSamples < maxTargetSamples;
+        }
+
+        private static bool appendPcm16Block(
+            short* pcm16,
+            int inChannels,
+            int sampleCount,
+            long maxTargetSamples,
+            AVCodecContext* aacCtx,
+            AVFormatContext* outCtx,
+            AVStream* outAudioStream,
+            AVFrame* aacFrame,
+            AVPacket* audioOutPkt,
+            ref int bufferedSamples,
+            int frameSize,
+            int outChannels,
+            ref long audioPts,
+            VideoPacketFeeder videoFeeder,
+            Action<long>? onAudioPtsProgress = null)
+        {
+            if (sampleCount <= 0)
+                return maxTargetSamples <= 0 || audioPts + bufferedSamples < maxTargetSamples;
+
+            int toCopy = sampleCount;
+
+            if (maxTargetSamples > 0)
+            {
+                long available = maxTargetSamples - (audioPts + bufferedSamples);
+                if (available <= 0)
+                    return false;
+
+                if (toCopy > available)
+                    toCopy = (int)available;
+            }
+
+            const int fade_samples = 512;
+            const float inv_int16 = 1.0f / 32768.0f;
+            int srcOffset = 0;
+
+            while (toCopy > 0)
+            {
+                if (bufferedSamples == 0)
+                    ffmpeg.av_frame_make_writable(aacFrame);
+
+                int space = frameSize - bufferedSamples;
+                int chunk = Math.Min(toCopy, space);
+
+                float* dstL = (float*)aacFrame->data[0] + bufferedSamples;
+                float* dstR = outChannels > 1 ? (float*)aacFrame->data[1] + bufferedSamples : null;
+
+                long chunkStartTotal = audioPts + bufferedSamples;
+                bool checkFade = maxTargetSamples > 0 && chunkStartTotal + chunk > maxTargetSamples - fade_samples;
+
+                if (inChannels > 1)
+                {
+                    for (int i = 0; i < chunk; i++)
+                    {
+                        int baseIdx = (srcOffset + i) * inChannels;
+                        float l = pcm16[baseIdx] * inv_int16;
+                        float r = pcm16[baseIdx + 1] * inv_int16;
+
+                        if (checkFade)
+                        {
+                            long remaining = maxTargetSamples - (chunkStartTotal + i);
+
+                            if (remaining < fade_samples)
+                            {
+                                float fade = (float)remaining / fade_samples;
+                                l *= fade;
+                                r *= fade;
+                            }
+                        }
+
+                        dstL[i] = l;
+                        if (dstR != null)
+                            dstR[i] = r;
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < chunk; i++)
+                    {
+                        float v = pcm16[srcOffset + i] * inv_int16;
+
+                        if (checkFade)
+                        {
+                            long remaining = maxTargetSamples - (chunkStartTotal + i);
+                            if (remaining < fade_samples)
+                                v *= (float)remaining / fade_samples;
+                        }
+
+                        dstL[i] = v;
+                        if (dstR != null)
+                            dstR[i] = v;
+                    }
+                }
+
+                srcOffset += chunk;
+                toCopy -= chunk;
+                bufferedSamples += chunk;
+
+                if (bufferedSamples == frameSize)
+                {
+                    sendAacFrame(aacCtx, outCtx, outAudioStream, aacFrame, audioOutPkt, frameSize, frameSize, outChannels, ref audioPts, videoFeeder, onAudioPtsProgress);
+                    bufferedSamples = 0;
+                }
+            }
+
+            return maxTargetSamples <= 0 || audioPts + bufferedSamples < maxTargetSamples;
+        }
+    }
+
+    internal sealed unsafe class CustomAvioStream
+    {
+        public const int DEFAULT_BUFFER_SIZE = 524288;
+
+        private readonly FileStream stream;
+        private readonly avio_alloc_context_read_packet? readDelegate;
+        private readonly avio_alloc_context_write_packet? writeDelegate;
+        private readonly avio_alloc_context_seek seekDelegate;
+        private AVIOContext* avioCtx;
+
+        public AVIOContext* Context => avioCtx;
+
+        private CustomAvioStream(FileStream stream, bool writable, int bufferSize)
+        {
+            this.stream = stream;
+
+            byte* ioBuffer = (byte*)ffmpeg.av_malloc((ulong)bufferSize);
+            if (ioBuffer == null)
+                throw new OutOfMemoryException($"av_malloc({bufferSize}) failed for AVIOContext buffer.");
+
+            seekDelegate = seekCallback;
+
+            if (writable)
+                writeDelegate = writeCallback;
+            else
+                readDelegate = readCallback;
+
+            avioCtx = ffmpeg.avio_alloc_context(
+                ioBuffer,
+                bufferSize,
+                writable ? 1 : 0,
+                null,
+                readDelegate != null ? (avio_alloc_context_read_packet_func)readDelegate : default,
+                writeDelegate != null ? (avio_alloc_context_write_packet_func)writeDelegate : default,
+                (avio_alloc_context_seek_func)seekDelegate);
+
+            if (avioCtx == null)
+            {
+                ffmpeg.av_free(ioBuffer);
+                throw new InvalidOperationException("avio_alloc_context failed.");
+            }
+        }
+
+        public static CustomAvioStream OpenRead(string path, int bufferSize = DEFAULT_BUFFER_SIZE)
+        {
+            var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize, FileOptions.SequentialScan);
+
+            try
+            {
+                return new CustomAvioStream(fs, writable: false, bufferSize);
+            }
+            catch
+            {
+                fs.Dispose();
+                throw;
+            }
+        }
+
+        public static CustomAvioStream OpenWrite(string path, int bufferSize = DEFAULT_BUFFER_SIZE)
+        {
+            var fs = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.None, bufferSize, FileOptions.None);
+
+            try
+            {
+                return new CustomAvioStream(fs, writable: true, bufferSize);
+            }
+            catch
+            {
+                fs.Dispose();
+                throw;
+            }
+        }
+
+        private int readCallback(void* opaque, byte* buf, int bufSize)
+        {
+            try
+            {
+                int read = stream.Read(new Span<byte>(buf, bufSize));
+                return read == 0 ? ffmpeg.AVERROR_EOF : read;
+            }
+            catch
+            {
+                return -1;
+            }
+        }
+
+        private int writeCallback(void* opaque, byte* buf, int bufSize)
+        {
+            try
+            {
+                stream.Write(new ReadOnlySpan<byte>(buf, bufSize));
+                return bufSize;
+            }
+            catch
+            {
+                return -1;
+            }
+        }
+
+        private long seekCallback(void* opaque, long offset, int whence)
+        {
+            try
+            {
+                if (whence == ffmpeg.AVSEEK_SIZE)
+                    return stream.Length;
+
+                int origin = whence & ~ffmpeg.AVSEEK_FORCE;
+                SeekOrigin seekOrigin = origin switch
+                {
+                    0 => SeekOrigin.Begin,
+                    1 => SeekOrigin.Current,
+                    2 => SeekOrigin.End,
+                    _ => (SeekOrigin)(-1)
+                };
+
+                if ((int)seekOrigin < 0)
+                    return -1;
+
+                return stream.Seek(offset, seekOrigin);
+            }
+            catch
+            {
+                return -1;
+            }
+        }
+
+        public void Dispose(bool flush)
+        {
+            if (flush && avioCtx != null)
+            {
+                try { ffmpeg.avio_flush(avioCtx); }
+                catch { }
+            }
+
+            if (avioCtx != null)
+            {
+                fixed (AVIOContext** ppCtx = &avioCtx)
+                    ffmpeg.avio_context_free(ppCtx);
+                avioCtx = null;
+            }
+
+            if (flush || writeDelegate == null)
+                stream.Dispose();
         }
     }
 
@@ -1005,28 +1344,37 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
     /// </summary>
     public sealed unsafe class FFmpegMp4Writer : IDisposable
     {
+        private const int large_packet_threshold = 1_048_576;
+
         private AVFormatContext* outCtx;
         private AVStream* videoStream;
         private AVPacket* pkt;
+        private CustomAvioStream? outAvio;
         private AVRational inputTimeBase;
         private bool isDisposed;
+        private long lastWrittenDts = long.MinValue;
 
+        private readonly ArrayPool<byte> largePacketPool = ArrayPool<byte>.Create(16 * 1024 * 1024, 4);
         private readonly Channel<QueuedVideoPacket> writeChannel;
         private readonly Task writeTask;
 
-        private readonly struct QueuedVideoPacket
+        internal readonly struct QueuedVideoPacket
         {
             public readonly byte[] Data;
             public readonly int Length;
-            public readonly long FrameIndex;
+            public readonly long PtsFrameIndex;
+            public readonly long DtsFrameIndex;
             public readonly bool IsKeyframe;
+            public readonly ArrayPool<byte> Pool;
 
-            public QueuedVideoPacket(byte[] data, int length, long frameIndex, bool isKeyframe)
+            public QueuedVideoPacket(byte[] data, int length, long ptsFrameIndex, long dtsFrameIndex, bool isKeyframe, ArrayPool<byte> pool)
             {
                 Data = data;
                 Length = length;
-                FrameIndex = frameIndex;
+                PtsFrameIndex = ptsFrameIndex;
+                DtsFrameIndex = dtsFrameIndex;
                 IsKeyframe = isKeyframe;
+                Pool = pool;
             }
         }
 
@@ -1077,14 +1425,9 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
             videoStream->r_frame_rate = new AVRational { num = fps, den = 1 };
             videoStream->avg_frame_rate = new AVRational { num = fps, den = 1 };
 
-            res = ffmpeg.avio_open(&outCtx->pb, outputPath, ffmpeg.AVIO_FLAG_WRITE);
-
-            if (res < 0)
-            {
-                ffmpeg.avformat_free_context(outCtx);
-                outCtx = null;
-                throw new InvalidOperationException($"avio_open failed on '{outputPath}': {res} ({FFmpegMp4Muxer.GetFFmpegErrorMessage(res)})");
-            }
+            outAvio = CustomAvioStream.OpenWrite(outputPath, CustomAvioStream.DEFAULT_BUFFER_SIZE);
+            outCtx->pb = outAvio.Context;
+            outCtx->flags |= ffmpeg.AVFMT_FLAG_CUSTOM_IO;
 
             FFmpegMp4Muxer.ApplyMetadata(outCtx, metadata);
 
@@ -1092,7 +1435,9 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
 
             if (res < 0)
             {
-                ffmpeg.avio_closep(&outCtx->pb);
+                outAvio.Dispose(flush: true);
+                outAvio = null;
+                outCtx->pb = null;
                 ffmpeg.avformat_free_context(outCtx);
                 outCtx = null;
                 throw new InvalidOperationException($"avformat_write_header failed: {res} ({FFmpegMp4Muxer.GetFFmpegErrorMessage(res)})");
@@ -1102,30 +1447,36 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
 
             if (pkt == null)
             {
-                ffmpeg.avio_closep(&outCtx->pb);
+                outAvio.Dispose(flush: true);
+                outAvio = null;
+                outCtx->pb = null;
                 ffmpeg.avformat_free_context(outCtx);
                 outCtx = null;
                 throw new InvalidOperationException("av_packet_alloc failed.");
             }
 
-            writeChannel = Channel.CreateBounded<QueuedVideoPacket>(new BoundedChannelOptions(2048)
+            writeChannel = Channel.CreateBounded<QueuedVideoPacket>(new BoundedChannelOptions(128)
             {
                 SingleWriter = true,
                 SingleReader = true,
                 FullMode = BoundedChannelFullMode.Wait
             });
 
-            writeTask = Task.Run(processWriteQueue);
+            writeTask = FFmpegWriteQueueHelper.RunAsync(writeChannel.Reader, writePacket);
         }
 
         public void WriteVideoPacket(ReadOnlySpan<byte> naluData, long frameIndex, bool isKeyframe)
+            => WriteVideoPacket(naluData, frameIndex, frameIndex, isKeyframe);
+
+        public void WriteVideoPacket(ReadOnlySpan<byte> naluData, long ptsFrameIndex, long dtsFrameIndex, bool isKeyframe)
         {
             if (isDisposed || outCtx == null || naluData.IsEmpty)
                 return;
 
-            byte[] rented = ArrayPool<byte>.Shared.Rent(naluData.Length);
+            ArrayPool<byte> pool = naluData.Length > large_packet_threshold ? largePacketPool : ArrayPool<byte>.Shared;
+            byte[] rented = pool.Rent(naluData.Length);
             naluData.CopyTo(rented);
-            var packet = new QueuedVideoPacket(rented, naluData.Length, frameIndex, isKeyframe);
+            var packet = new QueuedVideoPacket(rented, naluData.Length, ptsFrameIndex, dtsFrameIndex, isKeyframe, pool);
 
             if (!writeChannel.Writer.TryWrite(packet))
             {
@@ -1133,53 +1484,53 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
             }
         }
 
-        private void processWriteQueue()
+        private void writePacket(QueuedVideoPacket packet)
         {
-            var reader = writeChannel.Reader;
-
             try
             {
-                while (reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
+                if (outCtx != null && pkt != null)
                 {
-                    while (reader.TryRead(out var packet))
+                    long pts = packet.PtsFrameIndex;
+                    long dts = packet.DtsFrameIndex;
+
+                    if (dts > pts)
+                        dts = pts;
+
+                    if (lastWrittenDts != long.MinValue && dts <= lastWrittenDts)
                     {
-                        try
+                        dts = lastWrittenDts + 1;
+                        if (pts < dts)
+                            pts = dts;
+                    }
+
+                    lastWrittenDts = dts;
+
+                    fixed (byte* pData = packet.Data)
+                    {
+                        pkt->data = pData;
+                        pkt->size = packet.Length;
+                        pkt->pts = pts;
+                        pkt->dts = dts;
+                        pkt->duration = 1;
+                        pkt->stream_index = videoStream->index;
+                        pkt->flags = packet.IsKeyframe ? ffmpeg.AV_PKT_FLAG_KEY : 0;
+
+                        ffmpeg.av_packet_rescale_ts(pkt, inputTimeBase, videoStream->time_base);
+                        int ret = ffmpeg.av_write_frame(outCtx, pkt);
+
+                        if (ret < 0)
                         {
-                            if (outCtx != null && pkt != null)
-                            {
-                                fixed (byte* pData = packet.Data)
-                                {
-                                    pkt->data = pData;
-                                    pkt->size = packet.Length;
-                                    pkt->pts = packet.FrameIndex;
-                                    pkt->dts = packet.FrameIndex;
-                                    pkt->duration = 1;
-                                    pkt->stream_index = videoStream->index;
-                                    pkt->flags = packet.IsKeyframe ? ffmpeg.AV_PKT_FLAG_KEY : 0;
-
-                                    ffmpeg.av_packet_rescale_ts(pkt, inputTimeBase, videoStream->time_base);
-                                    int ret = ffmpeg.av_write_frame(outCtx, pkt);
-
-                                    if (ret < 0)
-                                    {
-                                        Logger.Log($"Replayer FFmpegWriter: av_write_frame failed: {ret} ({FFmpegMp4Muxer.GetFFmpegErrorMessage(ret)})",
-                                            LoggingTarget.Runtime, LogLevel.Error);
-                                    }
-
-                                    ffmpeg.av_packet_unref(pkt);
-                                }
-                            }
+                            Logger.Log($"Replayer FFmpegWriter: av_write_frame failed: {ret} ({FFmpegMp4Muxer.GetFFmpegErrorMessage(ret)})",
+                                LoggingTarget.Runtime, LogLevel.Error);
                         }
-                        finally
-                        {
-                            ArrayPool<byte>.Shared.Return(packet.Data);
-                        }
+
+                        ffmpeg.av_packet_unref(pkt);
                     }
                 }
             }
-            catch (Exception ex)
+            finally
             {
-                Logger.Log($"Replayer FFmpegWriter: Worker exception in processWriteQueue: {ex.Message}", LoggingTarget.Runtime, LogLevel.Debug);
+                packet.Pool.Return(packet.Data);
             }
         }
 
@@ -1235,7 +1586,7 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
             // Drain any remaining rented buffers from write channel
             while (writeChannel.Reader.TryRead(out var packet))
             {
-                ArrayPool<byte>.Shared.Return(packet.Data);
+                packet.Pool.Return(packet.Data);
             }
 
             if (pkt != null)
@@ -1245,22 +1596,46 @@ namespace osu.Game.Rulesets.Replayer.Encoder.FFmpeg
                 pkt = null;
             }
 
-            if (outCtx != null)
+            if (outAvio != null)
             {
-                if (outCtx->pb != null)
+                try
                 {
-                    try
-                    {
-                        ffmpeg.avio_closep(&outCtx->pb);
-                    }
-                    catch (Exception ex)
-                    {
-                        Logger.Log($"Replayer FFmpegWriter: Error closing avio: {ex.Message}", LoggingTarget.Runtime, LogLevel.Debug);
-                    }
+                    outAvio.Dispose(flush: disposing);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log($"Replayer FFmpegWriter: Error closing avio: {ex.Message}", LoggingTarget.Runtime, LogLevel.Debug);
                 }
 
+                if (outCtx != null)
+                    outCtx->pb = null;
+
+                outAvio = null;
+            }
+
+            if (outCtx != null)
+            {
                 ffmpeg.avformat_free_context(outCtx);
                 outCtx = null;
+            }
+        }
+    }
+
+    internal static class FFmpegWriteQueueHelper
+    {
+        public static async Task RunAsync<T>(ChannelReader<T> reader, Action<T> processItem)
+        {
+            try
+            {
+                while (await reader.WaitToReadAsync().ConfigureAwait(false))
+                {
+                    while (reader.TryRead(out var item))
+                        processItem(item);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"Replayer FFmpegWriter: Worker exception in processWriteQueue: {ex.Message}", LoggingTarget.Runtime, LogLevel.Debug);
             }
         }
     }

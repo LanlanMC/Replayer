@@ -30,6 +30,13 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
         private D3D11ColorConverter? colorConverter;
         private IMFDXGIDeviceManager? deviceManager;
         private IMFTransform? transform;
+        private IMFMediaEventGenerator? eventGenerator;
+        private IMFSample? manualSample;
+        private IMFMediaBuffer? manualBuffer;
+        private bool isAsyncMft;
+        private int pendingNeedInput;
+        private bool? originalMultithreadProtected;
+        private bool mfStarted;
         private bool isDisposed;
         private bool isFlushed;
         private long lastFrameIndex = -1;
@@ -65,6 +72,7 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
             try
             {
                 MediaFactory.MFStartup().CheckError();
+                mfStarted = true;
 
                 // 1. D3D11 color converter in GPU VRAM (BGRA -> NV12)
                 colorConverter = new D3D11ColorConverter(device, context, width, height, fps);
@@ -87,86 +95,128 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
 
                 if (count == 0 || ppp == IntPtr.Zero)
                 {
+                    if (ppp != IntPtr.Zero)
+                    {
+                        Marshal.FreeCoTaskMem(ppp);
+                        ppp = IntPtr.Zero;
+                    }
+
                     // Fallback to all encoders (sync + async) for this codec
                     flags = 0x0000003F; // All
                     MediaFactory.MFTEnumEx(TransformCategoryGuids.VideoEncoder, flags, null, reg, out ppp, out count);
                 }
 
                 if (count == 0 || ppp == IntPtr.Zero)
-                    throw new NotSupportedException($"No compatible MFT encoder found on this system for codec {targetCodecGuid}.");
-
-                IntPtr* ptrs = (IntPtr*)ppp;
-                var candidatesList = new List<(IMFActivate Activate, int Score, string Name)>();
-
-                string targetVendor = preferredVendor?.ToUpperInvariant() ?? getDeviceVendor(device);
-
-                for (uint i = 0; i < count; i++)
                 {
-                    var act = new IMFActivate(ptrs[i]);
-                    string vendor = "";
-                    string name = "";
-
-                    try { vendor = act.GetString(guid_vendor_id); }
-                    catch { }
-
-                    try { name = act.GetString(guid_friendly_name); }
-                    catch { }
-
-                    string combined = $"{vendor} {name}".ToUpperInvariant();
-                    int score = 50;
-
-                    if (!string.IsNullOrEmpty(targetVendor))
-                    {
-                        if (targetVendor == "AMD" && (combined.Contains("1002") || combined.Contains("AMD") || combined.Contains("RADEON")))
-                            score = 100;
-                        else if (targetVendor == "NVIDIA" && (combined.Contains("10DE") || combined.Contains("NVIDIA") || combined.Contains("GEFORCE")))
-                            score = 100;
-                        else if (targetVendor == "INTEL" && (combined.Contains("8086") || combined.Contains("INTEL") || combined.Contains("QUICKSYNC") || combined.Contains("ARC")))
-                            score = 100;
-                    }
-
-                    candidatesList.Add((act, score, name));
+                    if (ppp != IntPtr.Zero)
+                        Marshal.FreeCoTaskMem(ppp);
+                    throw new NotSupportedException($"No compatible MFT encoder found on this system for codec {targetCodecGuid}.");
                 }
 
-                candidatesList.Sort((a, b) => b.Score.CompareTo(a.Score));
-
-                IMFActivate? matchedActivate = null;
+                var candidatesList = new List<(IMFActivate Activate, int Score, string Name)>();
                 IMFTransform? matchedTransform = null;
                 string encoderName = "Unknown";
 
-                foreach (var item in candidatesList)
+                try
                 {
-                    var act = item.Activate;
+                    IntPtr* ptrs = (IntPtr*)ppp;
+                    string targetVendor = preferredVendor?.ToUpperInvariant() ?? getDeviceVendor(device);
 
-                    try
+                    for (uint i = 0; i < count; i++)
                     {
-                        act.Set(TransformAttributeKeys.TransformAsyncUnlock, (uint)1);
-                        var trans = act.ActivateObject<IMFTransform>();
-                        trans.Attributes.Set(TransformAttributeKeys.TransformAsyncUnlock, (uint)1);
+                        if (ptrs[i] == IntPtr.Zero)
+                            continue;
 
-                        matchedActivate = act;
-                        matchedTransform = trans;
-                        encoderName = !string.IsNullOrEmpty(item.Name) ? item.Name : "Hardware MFT";
-                        break;
+                        var act = new IMFActivate(ptrs[i]);
+                        ptrs[i] = IntPtr.Zero;
+
+                        string vendor = "";
+                        string name = "";
+
+                        try { vendor = act.GetString(guid_vendor_id); }
+                        catch { }
+
+                        try { name = act.GetString(guid_friendly_name); }
+                        catch { }
+
+                        string combined = $"{vendor} {name}".ToUpperInvariant();
+                        int score = 50;
+
+                        if (!string.IsNullOrEmpty(targetVendor))
+                        {
+                            if (targetVendor == "AMD" && (combined.Contains("1002") || combined.Contains("AMD") || combined.Contains("RADEON")))
+                                score = 100;
+                            else if (targetVendor == "NVIDIA" && (combined.Contains("10DE") || combined.Contains("NVIDIA") || combined.Contains("GEFORCE")))
+                                score = 100;
+                            else if (targetVendor == "INTEL" && (combined.Contains("8086") || combined.Contains("INTEL") || combined.Contains("QUICKSYNC") || combined.Contains("ARC")))
+                                score = 100;
+                        }
+
+                        candidatesList.Add((act, score, name));
                     }
-                    catch
+
+                    candidatesList.Sort((a, b) => b.Score.CompareTo(a.Score));
+
+                    foreach (var item in candidatesList)
                     {
-                        act.Dispose();
+                        var act = item.Activate;
+
+                        try
+                        {
+                            act.Set(TransformAttributeKeys.TransformAsyncUnlock, (uint)1);
+                            var trans = act.ActivateObject<IMFTransform>();
+                            trans.Attributes.Set(TransformAttributeKeys.TransformAsyncUnlock, (uint)1);
+
+                            matchedTransform = trans;
+                            encoderName = !string.IsNullOrEmpty(item.Name) ? item.Name : "Hardware MFT";
+                            break;
+                        }
+                        catch
+                        {
+                        }
                     }
+
+                    if (matchedTransform == null)
+                        throw new NotSupportedException($"Failed to activate any MFT encoder for codec {targetCodecGuid} (Vendor={targetVendor}).");
                 }
+                finally
+                {
+                    foreach (var item in candidatesList)
+                    {
+                        try { item.Activate.Dispose(); }
+                        catch { }
+                    }
 
-                Marshal.FreeCoTaskMem(ppp);
+                    IntPtr* ptrs = (IntPtr*)ppp;
 
-                if (matchedTransform == null)
-                    throw new NotSupportedException($"Failed to activate any MFT encoder for codec {targetCodecGuid} (Vendor={targetVendor}).");
+                    for (uint i = 0; i < count; i++)
+                    {
+                        if (ptrs[i] != IntPtr.Zero)
+                        {
+                            try { Marshal.Release(ptrs[i]); }
+                            catch { }
+
+                            ptrs[i] = IntPtr.Zero;
+                        }
+                    }
+
+                    Marshal.FreeCoTaskMem(ppp);
+                }
 
                 transform = matchedTransform;
                 Logger.Log($"Replayer MFT: Activated encoder '{encoderName}' for codec {targetCodecGuid}", LoggingTarget.Runtime, LogLevel.Debug);
 
+                if (transform.Attributes.GetUInt32(TransformAttributeKeys.TransformAsync, out uint asyncVal).Success && asyncVal != 0)
+                {
+                    eventGenerator = transform.QueryInterfaceOrNull<IMFMediaEventGenerator>();
+                    isAsyncMft = eventGenerator != null;
+                }
+
                 // Enable D3D11 Multithread Protection so MFT worker threads and game threads can safely access D3D11 device
                 using (var multithread = device.QueryInterfaceOrNull<ID3D11Multithread>())
                 {
-                    multithread?.SetMultithreadProtected(true);
+                    if (multithread != null)
+                        originalMultithreadProtected = multithread.SetMultithreadProtected(true);
                 }
 
                 // Configure low-latency & 0 B-frames to prevent frame pipeline buffering deadlock
@@ -236,11 +286,19 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
                 mftProvidesOutputSamples = (streamInfo.Flags & 0x00000100) != 0; // MFT_OUTPUT_STREAM_PROVIDES_SAMPLES
                 outputBufferSize = streamInfo.Size > 0 ? streamInfo.Size : (int)(width * height * 4);
 
+                if (!mftProvidesOutputSamples)
+                {
+                    manualBuffer = MediaFactory.MFCreateMemoryBuffer(outputBufferSize);
+                    manualSample = MediaFactory.MFCreateSample();
+                    manualSample.AddBuffer(manualBuffer);
+                }
+
                 // 8. Start streaming
                 transform.ProcessMessage(TMessageType.MessageNotifyBeginStreaming, UIntPtr.Zero);
                 transform.ProcessMessage(TMessageType.MessageNotifyStartOfStream, UIntPtr.Zero);
 
-                Logger.Log($"Replayer MFT: Initialized successfully ({width}x{height} @ {fps}fps, Codec={targetCodecGuid}, ProvidesSamples={mftProvidesOutputSamples})", LoggingTarget.Runtime,
+                Logger.Log($"Replayer MFT: Initialized successfully ({width}x{height} @ {fps}fps, Codec={targetCodecGuid}, Async={isAsyncMft}, ProvidesSamples={mftProvidesOutputSamples})",
+                    LoggingTarget.Runtime,
                     LogLevel.Debug);
             }
             catch (Exception ex)
@@ -258,7 +316,10 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
             lastFrameIndex = frameIndex;
 
             // 1. Drain any pending output packets before feeding new frame
-            drainOutput();
+            if (isAsyncMft)
+                pumpAsyncEventsNoWait();
+            else
+                drainOutput();
 
             int slot = (int)(frameIndex % D3D11ColorConverter.BUFFER_COUNT);
 
@@ -287,12 +348,46 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
             }
 
             // 4. Drain any ready output packets
-            drainOutput();
+            if (isAsyncMft)
+                pumpAsyncEventsNoWait();
+            else
+                drainOutput();
         }
 
         private void submitInputSample(IMFSample sample)
         {
-            int retries = 0;
+            if (isAsyncMft && eventGenerator != null)
+            {
+                int retries = 0;
+
+                while (true)
+                {
+                    pumpAsyncEventsNoWait();
+
+                    while (pendingNeedInput == 0)
+                    {
+                        using var ev = eventGenerator.GetEvent(0);
+                        dispatchAsyncEvent(ev);
+                    }
+
+                    pendingNeedInput--;
+
+                    try
+                    {
+                        transform!.ProcessInput(0, sample, 0);
+                        return;
+                    }
+                    catch (SharpGenException ex) when ((uint)ex.ResultCode.Code == 0xC00D36B5) // MF_E_NOTACCEPTING
+                    {
+                        retries++;
+
+                        if (retries > 100)
+                            throw new InvalidOperationException($"Async MFT encoder remained MF_E_NOTACCEPTING after {retries} retries on frame {lastFrameIndex}.", ex);
+                    }
+                }
+            }
+
+            int syncRetries = 0;
 
             while (true)
             {
@@ -303,21 +398,90 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
                 }
                 catch (SharpGenException ex) when ((uint)ex.ResultCode.Code == 0xC00D36B5) // MF_E_NOTACCEPTING
                 {
-                    retries++;
+                    syncRetries++;
                     context.Flush();
                     drainOutput();
 
-                    if (retries < 10)
+                    if (syncRetries < 10)
                         Thread.Yield();
                     else
                         Thread.Sleep(1);
 
-                    if (retries > 100)
-                    {
-                        Logger.Log($"Replayer MFT: Warning - submitInputSample reached {retries} retries on frame {lastFrameIndex}", LoggingTarget.Runtime, LogLevel.Debug);
-                        break;
-                    }
+                    if (syncRetries > 100)
+                        throw new InvalidOperationException($"MFT encoder remained MF_E_NOTACCEPTING after {syncRetries} retries on frame {lastFrameIndex}.", ex);
                 }
+            }
+        }
+
+        private void pumpAsyncEventsNoWait()
+        {
+            if (eventGenerator == null)
+                return;
+
+            while (true)
+            {
+                IMFMediaEvent ev;
+
+                try
+                {
+                    ev = eventGenerator.GetEvent(1); // MF_EVENT_FLAG_NO_WAIT
+                }
+                catch (SharpGenException ex) when (ex.ResultCode == ResultCode.NoEventsAvailable)
+                {
+                    break;
+                }
+
+                using (ev)
+                {
+                    dispatchAsyncEvent(ev);
+                }
+            }
+        }
+
+        private void dispatchAsyncEvent(IMFMediaEvent ev)
+        {
+            var eventType = ev.Type;
+
+            if (eventType == MediaEventTypes.TransformNeedInput)
+                pendingNeedInput++;
+            else if (eventType == MediaEventTypes.TransformHaveOutput)
+                processSingleOutput();
+            else if (eventType == MediaEventTypes.Error)
+                throw new InvalidOperationException($"MFT async event error: 0x{ev.Status.Code:X8}");
+        }
+
+        private void processSingleOutput()
+        {
+            if (transform == null)
+                return;
+
+            var outBuf = new OutputDataBuffer();
+
+            try
+            {
+                outBuf.Sample = null!;
+                outBuf.Events = null!;
+
+                if (!mftProvidesOutputSamples)
+                {
+                    manualBuffer!.CurrentLength = 0;
+                    outBuf.Sample = manualSample!;
+                }
+
+                var result = transform.ProcessOutput(ProcessOutputFlags.None, 1, ref outBuf, out _);
+
+                if (result == ResultCode.TransformNeedMoreInput || result.Failure)
+                    return;
+
+                if (outBuf.Sample != null)
+                    processOutputSample(outBuf.Sample);
+            }
+            finally
+            {
+                outBuf.Events?.Dispose();
+
+                if (outBuf.Sample != null && !ReferenceEquals(outBuf.Sample, manualSample))
+                    outBuf.Sample.Dispose();
             }
         }
 
@@ -330,9 +494,6 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
 
             while (true)
             {
-                IMFSample? manualSample = null;
-                IMFMediaBuffer? manualBuffer = null;
-
                 try
                 {
                     outBuf.Sample = null!;
@@ -340,10 +501,8 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
 
                     if (!mftProvidesOutputSamples)
                     {
-                        manualBuffer = MediaFactory.MFCreateMemoryBuffer(outputBufferSize);
-                        manualSample = MediaFactory.MFCreateSample();
-                        manualSample.AddBuffer(manualBuffer);
-                        outBuf.Sample = manualSample;
+                        manualBuffer!.CurrentLength = 0;
+                        outBuf.Sample = manualSample!;
                     }
 
                     var result = transform.ProcessOutput(ProcessOutputFlags.None, 1, ref outBuf, out _);
@@ -359,8 +518,9 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
                 finally
                 {
                     outBuf.Events?.Dispose();
-                    outBuf.Sample?.Dispose();
-                    manualBuffer?.Dispose();
+
+                    if (outBuf.Sample != null && !ReferenceEquals(outBuf.Sample, manualSample))
+                        outBuf.Sample.Dispose();
                 }
             }
         }
@@ -369,7 +529,9 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
         {
             try
             {
-                using (var contig = sample.ConvertToContiguousBuffer())
+                using (var contig = sample.BufferCount == 1
+                           ? sample.GetBufferByIndex(0)
+                           : sample.ConvertToContiguousBuffer())
                 {
                     contig.Lock(out var pData, out _, out int length);
 
@@ -378,13 +540,7 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
                         if (length > 0 && pData != IntPtr.Zero)
                         {
                             var span = new ReadOnlySpan<byte>((void*)pData, length);
-                            bool isKeyframe = false;
-
-                            try
-                            {
-                                isKeyframe = sample.GetUInt32(SampleAttributeKeys.CleanPoint) != 0;
-                            }
-                            catch { }
+                            bool isKeyframe = sample.GetUInt32(SampleAttributeKeys.CleanPoint, out uint cleanPoint).Success && cleanPoint != 0;
 
                             long frameIdx = lastFrameIndex;
 
@@ -421,7 +577,27 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
             try
             {
                 transform.ProcessMessage(TMessageType.MessageCommandDrain, UIntPtr.Zero);
-                drainOutput();
+
+                if (isAsyncMft && eventGenerator != null)
+                {
+                    while (true)
+                    {
+                        using var ev = eventGenerator.GetEvent(0);
+                        var eventType = ev.Type;
+
+                        if (eventType == MediaEventTypes.TransformHaveOutput)
+                            processSingleOutput();
+                        else if (eventType == MediaEventTypes.TransformDrainComplete)
+                            break;
+                        else if (eventType == MediaEventTypes.Error)
+                            throw new InvalidOperationException($"MFT async drain error: 0x{ev.Status.Code:X8}");
+                    }
+                }
+                else
+                {
+                    drainOutput();
+                }
+
                 transform.ProcessMessage(TMessageType.MessageNotifyEndOfStream, UIntPtr.Zero);
                 transform.ProcessMessage(TMessageType.MessageNotifyEndStreaming, UIntPtr.Zero);
             }
@@ -433,23 +609,49 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
 
         public void Dispose()
         {
+            Dispose(true);
+            GC.SuppressFinalize(this);
+        }
+
+        private void Dispose(bool disposing)
+        {
             if (isDisposed)
                 return;
 
-            isDisposed = true;
-
-            Flush();
-            releaseResources();
-            GC.SuppressFinalize(this);
+            try
+            {
+                if (disposing)
+                    Flush();
+            }
+            finally
+            {
+                isDisposed = true;
+                releaseResources();
+            }
         }
 
         ~MftD3D11Encoder()
         {
-            Dispose();
+            Dispose(false);
         }
 
         private void releaseResources()
         {
+            try { manualSample?.Dispose(); }
+            catch { }
+
+            manualSample = null;
+
+            try { manualBuffer?.Dispose(); }
+            catch { }
+
+            manualBuffer = null;
+
+            try { eventGenerator?.Dispose(); }
+            catch { }
+
+            eventGenerator = null;
+
             try { colorConverter?.Dispose(); }
             catch { }
 
@@ -465,8 +667,25 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
 
             deviceManager = null;
 
-            try { MediaFactory.MFShutdown(); }
-            catch { }
+            if (originalMultithreadProtected == false)
+            {
+                try
+                {
+                    using var multithread = device.QueryInterfaceOrNull<ID3D11Multithread>();
+                    multithread?.SetMultithreadProtected(false);
+                }
+                catch { }
+
+                originalMultithreadProtected = null;
+            }
+
+            if (mfStarted)
+            {
+                mfStarted = false;
+
+                try { MediaFactory.MFShutdown(); }
+                catch { }
+            }
         }
 
         private static string getDeviceVendor(ID3D11Device device)

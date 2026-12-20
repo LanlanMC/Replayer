@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -7,6 +8,7 @@ using System.Reflection;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
 using System.Threading.Tasks;
 using osu.Framework.Allocation;
 using osu.Framework.Bindables;
@@ -33,6 +35,14 @@ namespace osu.Game.Rulesets.Replayer.Rendering
 {
     public static class ReplayRenderPipeline
     {
+        private static readonly PropertyInfo? game_host_prop =
+            typeof(Framework.Game).GetProperty("Host", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+
+        private static readonly ConcurrentDictionary<string, Type?> type_name_cache = new(StringComparer.Ordinal);
+        private static readonly Lock ruleset_scan_lock = new();
+        private static Dictionary<string, Type>? scanned_rulesets_by_short_name;
+        private static Dictionary<int, Type>? scanned_rulesets_by_online_id;
+
         public static Ruleset? GetRulesetInstance(RulesetInfo? rulesetInfo, RulesetStore? rulesetStore = null)
         {
             if (rulesetInfo == null)
@@ -66,14 +76,14 @@ namespace osu.Game.Rulesets.Replayer.Rendering
             {
                 try
                 {
-                    var type = Type.GetType(rulesetInfo.InstantiationInfo);
+                    var type = type_name_cache.GetOrAdd(rulesetInfo.InstantiationInfo, static name => Type.GetType(name));
                     if (type != null && Activator.CreateInstance(type) is Ruleset instance)
                         return instance;
                 }
                 catch { }
             }
 
-            string shortName = rulesetInfo.ShortName.ToLowerInvariant();
+            string shortName = rulesetInfo.ShortName?.ToLowerInvariant() ?? string.Empty;
             int onlineId = rulesetInfo.OnlineID;
 
             string[] candidateTypeNames = (shortName, onlineId) switch
@@ -105,43 +115,80 @@ namespace osu.Game.Rulesets.Replayer.Rendering
             {
                 try
                 {
-                    var type = Type.GetType(typeName);
+                    var type = type_name_cache.GetOrAdd(typeName, static name => Type.GetType(name));
                     if (type != null && Activator.CreateInstance(type) is Ruleset instance)
                         return instance;
                 }
                 catch { }
             }
 
-            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+            ensureRulesetAssembliesScanned();
+
+            Type? matchedType = null;
+
+            if (!string.IsNullOrEmpty(shortName))
+                scanned_rulesets_by_short_name?.TryGetValue(shortName, out matchedType);
+
+            if (matchedType == null)
+                scanned_rulesets_by_online_id?.TryGetValue(onlineId, out matchedType);
+
+            if (matchedType != null)
             {
-                if (asm.FullName?.StartsWith("osu.Game.Rulesets.", StringComparison.OrdinalIgnoreCase) == true)
+                try
                 {
-                    try
-                    {
-                        foreach (var type in asm.GetExportedTypes())
-                        {
-                            if (typeof(Ruleset).IsAssignableFrom(type) && !type.IsAbstract)
-                            {
-                                try
-                                {
-                                    if (Activator.CreateInstance(type) is Ruleset instance)
-                                    {
-                                        if (instance.ShortName.Equals(shortName, StringComparison.OrdinalIgnoreCase) ||
-                                            instance.RulesetInfo.OnlineID == onlineId)
-                                        {
-                                            return instance;
-                                        }
-                                    }
-                                }
-                                catch { }
-                            }
-                        }
-                    }
-                    catch { }
+                    if (Activator.CreateInstance(matchedType) is Ruleset instance)
+                        return instance;
                 }
+                catch { }
             }
 
             return null;
+        }
+
+        private static void ensureRulesetAssembliesScanned()
+        {
+            if (Volatile.Read(ref scanned_rulesets_by_short_name) != null)
+                return;
+
+            lock (ruleset_scan_lock)
+            {
+                if (scanned_rulesets_by_short_name != null)
+                    return;
+
+                var byShortName = new Dictionary<string, Type>(StringComparer.OrdinalIgnoreCase);
+                var byOnlineId = new Dictionary<int, Type>();
+
+                foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    if (asm.FullName?.StartsWith("osu.Game.Rulesets.", StringComparison.OrdinalIgnoreCase) == true)
+                    {
+                        try
+                        {
+                            foreach (var type in asm.GetExportedTypes())
+                            {
+                                if (typeof(Ruleset).IsAssignableFrom(type) && !type.IsAbstract)
+                                {
+                                    try
+                                    {
+                                        if (Activator.CreateInstance(type) is Ruleset instance)
+                                        {
+                                            if (!string.IsNullOrEmpty(instance.ShortName))
+                                                byShortName.TryAdd(instance.ShortName, type);
+
+                                            byOnlineId.TryAdd(instance.RulesetInfo.OnlineID, type);
+                                        }
+                                    }
+                                    catch { }
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+
+                scanned_rulesets_by_online_id = byOnlineId;
+                Volatile.Write(ref scanned_rulesets_by_short_name, byShortName);
+            }
         }
 
         public static void EnsureScoreResolved(Score score, RulesetStore? rulesetStore)
@@ -506,9 +553,7 @@ namespace osu.Game.Rulesets.Replayer.Rendering
             }
 
             var resolvedHost = host
-                               ?? typeof(Framework.Game).GetProperty("Host",
-                                                            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
-                                                        ?.GetValue(game) as GameHost
+                               ?? game_host_prop?.GetValue(game) as GameHost
                                ?? game.Dependencies.Get<GameHost>();
 
             if (resolvedHost != null)
@@ -548,7 +593,8 @@ namespace osu.Game.Rulesets.Replayer.Rendering
             Score score,
             WorkingBeatmap workingBeatmap,
             IReadOnlyDependencyContainer dependencies,
-            INotificationOverlay? notificationOverlay)
+            INotificationOverlay? notificationOverlay,
+            bool extractAudio = true)
         {
             string configuredFfmpeg = ReplayerConfig.Get(ReplayerSetting.FFmpegPath, string.Empty);
             string? ffmpegPath = FFmpegLocator.DetectFFmpegPath(configuredFfmpeg);
@@ -622,7 +668,7 @@ namespace osu.Game.Rulesets.Replayer.Rendering
             bool videoOnly = ReplayerConfig.Get(ReplayerSetting.VideoOnly, false);
             string? audioFilePath = null;
 
-            if (!videoOnly && !HasDynamicRateMod(score.ScoreInfo))
+            if (extractAudio && !videoOnly && !HasDynamicRateMod(score.ScoreInfo))
             {
                 audioFilePath = ExtractBeatmapAudioTrack(workingBeatmap);
             }
@@ -861,7 +907,7 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                     if (string.IsNullOrEmpty(ext))
                         ext = ".mp3";
 
-                    string tempAudioPath = Path.Combine(Path.GetTempPath(), $"osu_replayer_track_{Guid.NewGuid():N}{ext}");
+                    string tempAudioPath = Path.Combine(ReplayRenderSession.GetTempDirectory(), $"osu_replayer_track_{Guid.NewGuid():N}{ext}");
 
                     using (var fileStream = File.Create(tempAudioPath))
                     {
@@ -894,7 +940,7 @@ namespace osu.Game.Rulesets.Replayer.Rendering
         {
             try
             {
-                string tempDir = Path.GetTempPath();
+                string tempDir = ReplayRenderSession.GetTempDirectory();
                 var maxAge = olderThan ?? TimeSpan.FromMinutes(30);
                 var cutoff = DateTime.UtcNow - maxAge;
 

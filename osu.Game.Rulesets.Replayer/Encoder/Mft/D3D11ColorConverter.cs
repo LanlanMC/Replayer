@@ -7,7 +7,8 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
 {
     public sealed class D3D11ColorConverter : IDisposable
     {
-        public const int BUFFER_COUNT = 2;
+        public const int BUFFER_COUNT = 4;
+        private const int max_input_views = 8;
 
         private readonly ID3D11Device device;
         private readonly ID3D11DeviceContext context;
@@ -21,7 +22,8 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
         private ID3D11VideoProcessor? processor;
         private readonly ID3D11Texture2D[] nv12Textures = new ID3D11Texture2D[BUFFER_COUNT];
         private readonly ID3D11VideoProcessorOutputView[] outputViews = new ID3D11VideoProcessorOutputView[BUFFER_COUNT];
-        private readonly Dictionary<IntPtr, ID3D11VideoProcessorInputView> inputViews = new();
+        private readonly List<(WeakReference<ID3D11Texture2D> Tex, IntPtr Ptr, ID3D11VideoProcessorInputView View)> inputViews = new(max_input_views);
+        private readonly VideoProcessorStream[] streams = new VideoProcessorStream[1];
 
         public ID3D11Texture2D GetNV12Texture(int slot)
         {
@@ -100,6 +102,9 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
             }
             catch (Exception ex)
             {
+                try { Dispose(); }
+                catch { }
+
                 throw new NotSupportedException($"Failed to initialize D3D11 Video Processor for color conversion: {ex.Message}", ex);
             }
         }
@@ -116,14 +121,46 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
                 throw new InvalidOperationException($"Output view at slot {index} is not initialized.");
 
             IntPtr key = sourceTexture.NativePointer;
+            ID3D11VideoProcessorInputView? inputView = null;
 
-            if (!inputViews.TryGetValue(key, out var inputView))
+            for (int i = inputViews.Count - 1; i >= 0; i--)
             {
-                if (inputViews.Count >= 16)
+                var entry = inputViews[i];
+
+                if (!entry.Tex.TryGetTarget(out var target) || target.NativePointer == IntPtr.Zero)
                 {
-                    foreach (var view in inputViews.Values)
-                        view.Dispose();
-                    inputViews.Clear();
+                    entry.View.Dispose();
+                    inputViews.RemoveAt(i);
+                    continue;
+                }
+
+                if (ReferenceEquals(target, sourceTexture) && entry.Ptr == key)
+                {
+                    inputView = entry.View;
+
+                    if (i != inputViews.Count - 1)
+                    {
+                        inputViews.RemoveAt(i);
+                        inputViews.Add(entry);
+                    }
+
+                    break;
+                }
+
+                if (entry.Ptr == key)
+                {
+                    // NativePointer address was reused by a different texture instance
+                    entry.View.Dispose();
+                    inputViews.RemoveAt(i);
+                }
+            }
+
+            if (inputView == null)
+            {
+                if (inputViews.Count >= max_input_views)
+                {
+                    inputViews[0].View.Dispose();
+                    inputViews.RemoveAt(0);
                 }
 
                 var inputViewDesc = new VideoProcessorInputViewDescription
@@ -132,44 +169,44 @@ namespace osu.Game.Rulesets.Replayer.Encoder.Mft
                     Texture2D = new Texture2DVideoProcessorInputView { MipSlice = 0 }
                 };
                 inputView = videoDevice.CreateVideoProcessorInputView(sourceTexture, enumerator, inputViewDesc);
-                inputViews[key] = inputView;
+                inputViews.Add((new WeakReference<ID3D11Texture2D>(sourceTexture), key, inputView));
             }
 
-            var streams = new[]
+            streams[0] = new VideoProcessorStream
             {
-                new VideoProcessorStream
-                {
-                    Enable = true,
-                    OutputIndex = 0,
-                    InputFrameOrField = 0,
-                    PastFrames = 0,
-                    FutureFrames = 0,
-                    InputSurface = inputView
-                }
+                Enable = true,
+                OutputIndex = 0,
+                InputFrameOrField = 0,
+                PastFrames = 0,
+                FutureFrames = 0,
+                InputSurface = inputView
             };
 
             videoContext.VideoProcessorBlt(processor, outputView, 0, streams.Length, streams);
-
-            // Crucial: flush video commands immediately to GPU hardware queue to prevent pipeline stalls
-            context.Flush();
         }
 
         public void Dispose()
         {
-            foreach (var view in inputViews.Values)
-                view.Dispose();
+            foreach (var entry in inputViews)
+                entry.View.Dispose();
             inputViews.Clear();
 
             for (int i = 0; i < BUFFER_COUNT; i++)
             {
                 outputViews[i]?.Dispose();
+                outputViews[i] = null!;
                 nv12Textures[i]?.Dispose();
+                nv12Textures[i] = null!;
             }
 
             processor?.Dispose();
+            processor = null;
             enumerator?.Dispose();
+            enumerator = null;
             videoContext?.Dispose();
+            videoContext = null;
             videoDevice?.Dispose();
+            videoDevice = null;
         }
     }
 }

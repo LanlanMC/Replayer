@@ -2,6 +2,7 @@
 // See the LICENCE file in the repository root for full licence text.
 
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -131,8 +132,9 @@ namespace osu.Game.Rulesets.Replayer.UI
             {
                 if (renderSession.Aborted)
                 {
-                    renderSession.Cleanup();
+                    var sessionToCleanup = renderSession;
                     renderSession = null;
+                    offloadSessionCleanup(sessionToCleanup);
                     this.Exit();
                     return;
                 }
@@ -167,8 +169,9 @@ namespace osu.Game.Rulesets.Replayer.UI
                     return;
                 }
 
-                renderSession.Cleanup();
+                var fallbackSession = renderSession;
                 renderSession = null;
+                offloadSessionCleanup(fallbackSession);
                 this.Exit();
                 return;
             }
@@ -208,16 +211,20 @@ namespace osu.Game.Rulesets.Replayer.UI
 
             if (renderSession != null)
             {
-                renderSession.Aborted = true;
-                renderSession.Cleanup();
+                var sessionToCleanup = renderSession;
                 renderSession = null;
+                sessionToCleanup.Aborted = true;
+
+                if (isDisposing)
+                    offloadSessionCleanup(sessionToCleanup);
             }
 
             score = null;
             workingBeatmap = null;
             originalBeatmap = null;
 
-            Task.Run(() => ReplayRenderPipeline.CleanupStaleTempFiles());
+            if (isDisposing)
+                Task.Run(() => ReplayRenderPipeline.CleanupStaleTempFiles());
         }
 
         public override bool OnExiting(ScreenExitEvent e)
@@ -273,13 +280,30 @@ namespace osu.Game.Rulesets.Replayer.UI
         {
             if (renderSession != null)
             {
-                renderSession.Aborted = true;
-                renderSession.Cleanup();
+                var sessionToCleanup = renderSession;
                 renderSession = null;
+                sessionToCleanup.Aborted = true;
+                offloadSessionCleanup(sessionToCleanup);
             }
 
             this.Exit();
             return true;
+        }
+
+        private static void offloadSessionCleanup(ReplayRenderSession session)
+        {
+            Task.Run(async () =>
+            {
+                try
+                {
+                    await session.WaitPendingCleanupAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+
+                session.Cleanup();
+            });
         }
 
         [BackgroundDependencyLoader]
@@ -804,9 +828,22 @@ namespace osu.Game.Rulesets.Replayer.UI
             encoderBindable = new Bindable<ReplayerEncoderType>(ReplayerEncoderType.Auto);
             config.BindWith(ReplayerSetting.VideoEncoder, encoderBindable);
 
-            var availableEncoders = HardwareEncoderDetector.GetAvailableEncoders();
-            if (!availableEncoders.Contains(encoderBindable.Value))
-                encoderBindable.Value = ReplayerEncoderType.Auto;
+            var cachedEncoders = HardwareEncoderDetector.TryGetCachedEncoders();
+            IReadOnlyList<ReplayerEncoderType> availableEncoders;
+
+            if (cachedEncoders != null)
+            {
+                availableEncoders = cachedEncoders;
+                if (!availableEncoders.Contains(encoderBindable.Value))
+                    encoderBindable.Value = ReplayerEncoderType.Auto;
+            }
+            else
+            {
+                var initialEncoders = new List<ReplayerEncoderType> { ReplayerEncoderType.Auto };
+                if (encoderBindable.Value != ReplayerEncoderType.Auto)
+                    initialEncoders.Add(encoderBindable.Value);
+                availableEncoders = initialEncoders;
+            }
 
             outputDirBindable = new Bindable<string>(string.Empty);
             config.BindWith(ReplayerSetting.OutputDirectory, outputDirBindable);
@@ -841,12 +878,7 @@ namespace osu.Game.Rulesets.Replayer.UI
                         Current = framerateBindable,
                         KeyboardStep = 10
                     }),
-                    new SettingsItemV2(new FormDropdown<ReplayerEncoderType>
-                    {
-                        Caption = ReplayerStrings.VideoEncoder,
-                        Current = encoderBindable,
-                        Items = availableEncoders
-                    }),
+                    new SettingsItemV2(CreateEncoderDropdown(availableEncoders, cachedEncoders == null)),
                     new SettingsItemV2(new FormSliderBar<int>
                     {
                         Caption = ReplayerStrings.VideoQuality,
@@ -920,6 +952,39 @@ namespace osu.Game.Rulesets.Replayer.UI
             ];
         }
 
+        private FormDropdown<ReplayerEncoderType> CreateEncoderDropdown(IReadOnlyList<ReplayerEncoderType> initialItems, bool detectAsync)
+        {
+            var dropdown = new FormDropdown<ReplayerEncoderType>
+            {
+                Caption = ReplayerStrings.VideoEncoder,
+                Current = encoderBindable!,
+                Items = initialItems
+            };
+
+            if (detectAsync)
+            {
+                Task.Run(HardwareEncoderDetector.GetAvailableEncoders).ContinueWith(t =>
+                {
+                    if (!t.IsCompletedSuccessfully)
+                        return;
+
+                    var detected = t.Result;
+                    Schedule(() =>
+                    {
+                        if (IsDisposed)
+                            return;
+
+                        dropdown.Items = detected;
+
+                        if (encoderBindable != null && !detected.Contains(encoderBindable.Value))
+                            encoderBindable.Value = ReplayerEncoderType.Auto;
+                    });
+                }, TaskScheduler.Default);
+            }
+
+            return dropdown;
+        }
+
         private static BindableNumber<int> getIntBindable(ReplayerConfigManager config, ReplayerSetting setting, int fallback, int min, int max)
         {
             var bindable = new BindableInt(fallback)
@@ -959,7 +1024,7 @@ namespace osu.Game.Rulesets.Replayer.UI
             if (score.ScoreInfo.Mods.Length > 0)
                 Mods.Value = score.ScoreInfo.Mods;
 
-            var options = ReplayRenderPipeline.PrepareOptions(score, workingBeatmap, Dependencies, notificationOverlay);
+            var options = ReplayRenderPipeline.PrepareOptions(score, workingBeatmap, Dependencies, notificationOverlay, extractAudio: false);
             if (options == null)
                 return;
 
@@ -978,6 +1043,13 @@ namespace osu.Game.Rulesets.Replayer.UI
             if (skipIntroBindable != null)
                 options.SkipIntro = skipIntroBindable.Value;
 
+            options.Metadata = ReplayRenderPipeline.BuildExportMetadata(score, workingBeatmap, options);
+
+            renderSession = new ReplayRenderSession(score, workingBeatmap, options)
+            {
+                CurrentPass = RenderPass.Video
+            };
+
             if (!options.VideoOnly)
             {
                 if (ReplayRenderPipeline.HasDynamicRateMod(score.ScoreInfo))
@@ -987,95 +1059,85 @@ namespace osu.Game.Rulesets.Replayer.UI
                 }
                 else
                 {
-                    if (string.IsNullOrEmpty(options.AudioFilePath) || !File.Exists(options.AudioFilePath))
+                    var beatmapForExtraction = workingBeatmap;
+                    var sessionForExtraction = renderSession;
+                    renderSession.AudioExtractionTask = Task.Run(() =>
                     {
-                        options.AudioFilePath = ReplayRenderPipeline.ExtractBeatmapAudioTrack(workingBeatmap);
-                    }
-                }
-            }
-            else
-            {
-                if (!string.IsNullOrEmpty(options.AudioFilePath))
-                {
-                    try { File.Delete(options.AudioFilePath); }
-                    catch { }
-
-                    options.AudioFilePath = null;
+                        string? extracted = ReplayRenderPipeline.ExtractBeatmapAudioTrack(beatmapForExtraction);
+                        if (!string.IsNullOrEmpty(extracted))
+                            sessionForExtraction.Options.AudioFilePath = extracted;
+                    });
                 }
             }
 
-            options.Metadata = ReplayRenderPipeline.BuildExportMetadata(score, workingBeatmap, options);
-
-            renderSession = new ReplayRenderSession(score, workingBeatmap, options)
-            {
-                CurrentPass = RenderPass.Video
-            };
             this.Push(new ReplayerPlayerLoader(renderSession));
         }
 
         private void finalizeRender(ReplayRenderSession session)
         {
             string videoPath = session.TempVideoPath;
-            string? audioPath = session.AudioPassCompleted
-                ? session.TempAudioPath
-                : !string.IsNullOrEmpty(session.Options.AudioFilePath)
-                    ? session.Options.AudioFilePath
-                    : null;
             var options = session.Options;
-
-            if (session.ResultsAudioRecorded && !string.IsNullOrEmpty(session.TempResultsAudioPath) && File.Exists(session.TempResultsAudioPath))
-            {
-                options.ResultsAudioPath = session.TempResultsAudioPath;
-                options.GameplayDurationSeconds = session.GameplayDurationSeconds;
-            }
-
             var overlay = notificationOverlay;
             var gameHost = host;
-
-            // Null out Score & WorkingBeatmap references before entering background muxing task (Audit 4.1)
-            try
-            {
-                typeof(ReplayRenderSession).GetField("<Score>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(session, null);
-                typeof(ReplayRenderSession).GetField("<WorkingBeatmap>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(session, null);
-            }
-            catch
-            {
-            }
 
             score = null;
             workingBeatmap = null;
             renderSession = null;
 
-            bool needsAudioPreprocess = !options.AudioPreprocessed && !string.IsNullOrEmpty(audioPath);
-            bool hasMuxAudio = !options.VideoOnly && !string.IsNullOrEmpty(audioPath) && File.Exists(audioPath) && new FileInfo(audioPath).Length > 44;
-            bool showProgressToast = overlay != null && (needsAudioPreprocess || hasMuxAudio);
-            string outputFilename = Path.GetFileName(options.OutputPath);
-
-            ProgressNotification? progressNotification = null;
-
-            if (showProgressToast)
-            {
-                progressNotification = new ProgressNotification
-                {
-                    IsImportant = true,
-                    State = ProgressNotificationState.Active,
-                    Text = needsAudioPreprocess
-                        ? ReplayerStrings.ProcessingOfflineAudio
-                        : ReplayerStrings.MuxingVideoAndAudio,
-                    Progress = 0f,
-                    CompletionText = ReplayerStrings.RenderCompletedSavedTo(outputFilename),
-                    CompletionClickAction = () =>
-                    {
-                        gameHost.PresentFileExternally(options.OutputPath);
-                        return true;
-                    }
-                };
-
-                gameHost.UpdateThread.Scheduler.Add(() => overlay!.Post(progressNotification));
-            }
-
             Task.Run(async () =>
             {
+                await session.WaitPendingCleanupAsync().ConfigureAwait(false);
+
+                // Null out Score & WorkingBeatmap references after background extraction/synthesis tasks finish (Audit 4.1)
+                try
+                {
+                    typeof(ReplayRenderSession).GetField("<Score>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(session, null);
+                    typeof(ReplayRenderSession).GetField("<WorkingBeatmap>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(session, null);
+                }
+                catch
+                {
+                }
+
+                string? audioPath = session.AudioPassCompleted
+                    ? session.TempAudioPath
+                    : !string.IsNullOrEmpty(options.AudioFilePath)
+                        ? options.AudioFilePath
+                        : null;
+
+                if (session.ResultsAudioRecorded && !string.IsNullOrEmpty(session.TempResultsAudioPath) && File.Exists(session.TempResultsAudioPath))
+                {
+                    options.ResultsAudioPath = session.TempResultsAudioPath;
+                    options.GameplayDurationSeconds = session.GameplayDurationSeconds;
+                }
+
+                bool needsAudioPreprocess = !options.AudioPreprocessed && !string.IsNullOrEmpty(audioPath);
+                bool hasMuxAudio = !options.VideoOnly && !string.IsNullOrEmpty(audioPath) && File.Exists(audioPath) && new FileInfo(audioPath).Length > 44;
+                bool showProgressToast = overlay != null && (needsAudioPreprocess || hasMuxAudio);
+                string outputFilename = Path.GetFileName(options.OutputPath);
+
+                ProgressNotification? progressNotification = null;
+
+                if (showProgressToast)
+                {
+                    progressNotification = new ProgressNotification
+                    {
+                        IsImportant = true,
+                        State = ProgressNotificationState.Active,
+                        Text = needsAudioPreprocess
+                            ? ReplayerStrings.ProcessingOfflineAudio
+                            : ReplayerStrings.MuxingVideoAndAudio,
+                        Progress = 0f,
+                        CompletionText = ReplayerStrings.RenderCompletedSavedTo(outputFilename),
+                        CompletionClickAction = () =>
+                        {
+                            gameHost.PresentFileExternally(options.OutputPath);
+                            return true;
+                        }
+                    };
+
+                    gameHost.UpdateThread.Scheduler.Add(() => overlay!.Post(progressNotification));
+                }
+
                 string? processedAudioPath = null;
 
                 try

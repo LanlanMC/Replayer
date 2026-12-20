@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Reflection;
 using osu.Framework.Logging;
 using osu.Framework.Timing;
@@ -69,6 +70,10 @@ namespace osu.Game.Rulesets.Replayer.Rendering
             }
         }
 
+        private sealed record ReplayHandlerAccessors(FieldInfo? ReplayField, FieldInfo? FrameIndexField, PropertyInfo? CurrentTimeProp);
+
+        private static readonly ConcurrentDictionary<Type, ReplayHandlerAccessors> replay_handler_cache = new();
+
         public static void ResetReplayHandler(ReplayInputHandler? handler, double targetTime)
         {
             if (handler == null)
@@ -84,11 +89,12 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                 if (type == null)
                     return;
 
-                var replayField = type.GetField("replay", BindingFlags.Instance | BindingFlags.NonPublic);
-                var frameIndexField = type.GetField("currentFrameIndex", BindingFlags.Instance | BindingFlags.NonPublic);
-                var currentTimeProp = type.GetProperty("CurrentTime", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                var accessors = replay_handler_cache.GetOrAdd(type, static t => new ReplayHandlerAccessors(
+                    t.GetField("replay", BindingFlags.Instance | BindingFlags.NonPublic),
+                    t.GetField("currentFrameIndex", BindingFlags.Instance | BindingFlags.NonPublic),
+                    t.GetProperty("CurrentTime", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)));
 
-                if (replayField?.GetValue(handler) is Replay replay && frameIndexField != null)
+                if (accessors.ReplayField?.GetValue(handler) is Replay replay && accessors.FrameIndexField != null)
                 {
                     var frames = replay.Frames;
                     int newIndex = -1;
@@ -114,8 +120,8 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                         }
                     }
 
-                    frameIndexField.SetValue(handler, newIndex);
-                    currentTimeProp?.SetValue(handler, targetTime);
+                    accessors.FrameIndexField.SetValue(handler, newIndex);
+                    accessors.CurrentTimeProp?.SetValue(handler, targetTime);
                 }
             }
             catch (Exception ex)

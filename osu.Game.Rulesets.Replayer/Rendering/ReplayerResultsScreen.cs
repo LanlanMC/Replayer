@@ -4,6 +4,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using osu.Framework.Allocation;
 using osu.Framework.Audio;
@@ -207,9 +208,15 @@ namespace osu.Game.Rulesets.Replayer.Rendering
             if (resultsAudioRecorder != null && realTimer != null)
             {
                 double nextTargetFrameTime = currentTargetFrameTime + videoFrameDurationMs;
+                double remainMs = nextTargetFrameTime - realTimer.Elapsed.TotalMilliseconds;
 
-                if (realTimer.Elapsed.TotalMilliseconds < nextTargetFrameTime)
+                if (remainMs > 0)
                 {
+                    if (remainMs > 2.0)
+                        Thread.Sleep(1);
+                    else if (remainMs > 0.25)
+                        Thread.Yield();
+
                     resultsClock?.Hold();
                     return base.UpdateSubTree();
                 }
@@ -228,7 +235,8 @@ namespace osu.Game.Rulesets.Replayer.Rendering
 
         private void onBeforeSwap(GameHost gameHost)
         {
-            if (!isRecording || pass != RenderPass.Video || videoEncoder == null)
+            var encoder = videoEncoder;
+            if (!isRecording || pass != RenderPass.Video || encoder == null)
                 return;
 
             if (!framePendingCapture)
@@ -249,9 +257,9 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                     {
                         var d3d11Tex = ReplayerRenderPlayer.GetDeviceTexture(swapchainTex);
 
-                        if (d3d11Tex != null && videoEncoder != null)
+                        if (d3d11Tex != null)
                         {
-                            videoEncoder.EncodeFrame(d3d11Tex, totalFramesSent);
+                            encoder.EncodeFrame(d3d11Tex, totalFramesSent);
 
                             if (debugLogWriter != null)
                             {
@@ -286,41 +294,37 @@ namespace osu.Game.Rulesets.Replayer.Rendering
 
             hasCompleted = true;
             isRecording = false;
-
-            closeDebugLog();
             framePendingCapture = false;
 
             closeDebugLog();
 
             GameHostSwapPatch.ResetAndWait();
 
-            Task.Run(async () =>
+            var encoder = Interlocked.Exchange(ref videoEncoder, null);
+            var writer = Interlocked.Exchange(ref mp4Writer, null);
+            var recorder = Interlocked.Exchange(ref resultsAudioRecorder, null);
+
+            var finishTask = Task.Run(async () =>
             {
                 try
                 {
-                    if (resultsAudioRecorder != null)
+                    if (recorder != null)
                     {
-                        await resultsAudioRecorder.StopAsync().ConfigureAwait(false);
+                        await recorder.StopAsync().ConfigureAwait(false);
 
-                        if (resultsAudioRecorder.BytesRecorded > 44)
+                        if (recorder.BytesRecorded > 44)
                         {
                             session.ResultsAudioRecorded = true;
-                            Logger.Log($"Replayer: Results screen audio pass completed. Temp audio saved: {session.TempResultsAudioPath} ({resultsAudioRecorder.BytesRecorded} bytes)",
+                            Logger.Log($"Replayer: Results screen audio pass completed. Temp audio saved: {session.TempResultsAudioPath} ({recorder.BytesRecorded} bytes)",
                                 LoggingTarget.Runtime, LogLevel.Debug);
                         }
 
-                        resultsAudioRecorder.Dispose();
-                        resultsAudioRecorder = null;
+                        recorder.Dispose();
                     }
 
-                    lock (GameHostSwapPatch.SwapLock)
-                    {
-                        videoEncoder?.Flush();
-                        videoEncoder?.Dispose();
-                        videoEncoder = null;
-                        mp4Writer?.Dispose();
-                        mp4Writer = null;
-                    }
+                    encoder?.Flush();
+                    encoder?.Dispose();
+                    writer?.Dispose();
 
                     session.VideoPassCompleted = true;
                     Logger.Log($"Replayer: Video pass completed (including results screen). Temp video saved: {session.TempVideoPath}");
@@ -333,6 +337,8 @@ namespace osu.Game.Rulesets.Replayer.Rendering
 
                 safeExit();
             });
+
+            session.RegisterPendingCleanup(finishTask);
         }
 
         private void finishAudioPass()
@@ -345,23 +351,24 @@ namespace osu.Game.Rulesets.Replayer.Rendering
 
             closeDebugLog();
 
-            Task.Run(async () =>
+            var recorder = Interlocked.Exchange(ref audioRecorder, null);
+
+            var finishTask = Task.Run(async () =>
             {
                 try
                 {
-                    if (audioRecorder != null)
+                    if (recorder != null)
                     {
-                        await audioRecorder.StopAsync().ConfigureAwait(false);
+                        await recorder.StopAsync().ConfigureAwait(false);
 
-                        if (audioRecorder.BytesRecorded > 44)
+                        if (recorder.BytesRecorded > 44)
                         {
                             session.AudioPassCompleted = true;
-                            Logger.Log($"Replayer: Audio pass completed (including results screen). Temp audio saved: {session.TempAudioPath} ({audioRecorder.BytesRecorded} bytes)",
+                            Logger.Log($"Replayer: Audio pass completed (including results screen). Temp audio saved: {session.TempAudioPath} ({recorder.BytesRecorded} bytes)",
                                 LoggingTarget.Runtime, LogLevel.Debug);
                         }
 
-                        audioRecorder.Dispose();
-                        audioRecorder = null;
+                        recorder.Dispose();
                     }
                 }
                 catch (Exception ex)
@@ -372,6 +379,8 @@ namespace osu.Game.Rulesets.Replayer.Rendering
 
                 safeExit();
             });
+
+            session.RegisterPendingCleanup(finishTask);
         }
 
         private void safeExit()
@@ -427,47 +436,7 @@ namespace osu.Game.Rulesets.Replayer.Rendering
 
             closeDebugLog();
 
-            if (options.Debug && !string.IsNullOrEmpty(options.OutputPath))
-            {
-                try
-                {
-                    string logPath = Path.ChangeExtension(options.OutputPath, ".log");
-
-                    if (File.Exists(logPath))
-                        File.Delete(logPath);
-                }
-                catch
-                {
-                }
-            }
-
-            GameHostSwapPatch.ResetAndWait();
-
-            try
-            {
-                lock (GameHostSwapPatch.SwapLock)
-                {
-                    videoEncoder?.Dispose();
-                    videoEncoder = null;
-                    mp4Writer?.Dispose();
-                    mp4Writer = null;
-                }
-            }
-            catch { }
-
-            try
-            {
-                audioRecorder?.Dispose();
-                audioRecorder = null;
-            }
-            catch { }
-
-            try
-            {
-                resultsAudioRecorder?.Dispose();
-                resultsAudioRecorder = null;
-            }
-            catch { }
+            detachAndDisposeResourcesAsync(deleteAbortedLog: true);
 
             safeExit();
         }
@@ -478,35 +447,11 @@ namespace osu.Game.Rulesets.Replayer.Rendering
             ProcessCustomClock = true;
             FinishTransforms(true);
 
+            isRecording = false;
+            framePendingCapture = false;
             closeDebugLog();
 
-            GameHostSwapPatch.ResetAndWait();
-
-            try
-            {
-                lock (GameHostSwapPatch.SwapLock)
-                {
-                    videoEncoder?.Dispose();
-                    videoEncoder = null;
-                    mp4Writer?.Dispose();
-                    mp4Writer = null;
-                }
-            }
-            catch { }
-
-            try
-            {
-                audioRecorder?.Dispose();
-                audioRecorder = null;
-            }
-            catch { }
-
-            try
-            {
-                resultsAudioRecorder?.Dispose();
-                resultsAudioRecorder = null;
-            }
-            catch { }
+            detachAndDisposeResourcesAsync();
 
             return base.OnExiting(e);
         }
@@ -523,37 +468,58 @@ namespace osu.Game.Rulesets.Replayer.Rendering
         {
             base.Dispose(isDisposing);
 
+            if (!isDisposing)
+                return;
+
             closeDebugLog();
 
             isRecording = false;
             framePendingCapture = false;
+            detachAndDisposeResourcesAsync();
+        }
+
+        private void detachAndDisposeResourcesAsync(bool deleteAbortedLog = false)
+        {
             GameHostSwapPatch.ResetAndWait();
 
-            try
+            var encoder = Interlocked.Exchange(ref videoEncoder, null);
+            var writer = Interlocked.Exchange(ref mp4Writer, null);
+            var recorder = Interlocked.Exchange(ref audioRecorder, null);
+            var resultsRecorder = Interlocked.Exchange(ref resultsAudioRecorder, null);
+
+            string? logPathToDelete = deleteAbortedLog && options.Debug && !string.IsNullOrEmpty(options.OutputPath)
+                ? Path.ChangeExtension(options.OutputPath, ".log")
+                : null;
+
+            if (encoder == null && writer == null && recorder == null && resultsRecorder == null && string.IsNullOrEmpty(logPathToDelete))
+                return;
+
+            var cleanupTask = Task.Run(() =>
             {
-                lock (GameHostSwapPatch.SwapLock)
+                if (!string.IsNullOrEmpty(logPathToDelete))
                 {
-                    videoEncoder?.Dispose();
-                    videoEncoder = null;
-                    mp4Writer?.Dispose();
-                    mp4Writer = null;
+                    try
+                    {
+                        if (File.Exists(logPathToDelete))
+                            File.Delete(logPathToDelete);
+                    }
+                    catch { }
                 }
-            }
-            catch { }
 
-            try
-            {
-                audioRecorder?.Dispose();
-                audioRecorder = null;
-            }
-            catch { }
+                try { encoder?.Dispose(); }
+                catch { }
 
-            try
-            {
-                resultsAudioRecorder?.Dispose();
-                resultsAudioRecorder = null;
-            }
-            catch { }
+                try { writer?.Dispose(); }
+                catch { }
+
+                try { recorder?.Dispose(); }
+                catch { }
+
+                try { resultsRecorder?.Dispose(); }
+                catch { }
+            });
+
+            session.RegisterPendingCleanup(cleanupTask);
         }
 
         private void closeDebugLog()

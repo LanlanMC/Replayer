@@ -2,7 +2,6 @@ using System;
 using System.Reflection;
 using osu.Framework.Audio;
 using osu.Framework.Logging;
-using osu.Framework.Timing;
 using osu.Game.Beatmaps;
 using osu.Game.Screens.Play;
 
@@ -13,6 +12,15 @@ namespace osu.Game.Rulesets.Replayer.Rendering
     /// </summary>
     public partial class ReplayerGameplayClockContainer : MasterGameplayClockContainer
     {
+        private static readonly PropertyInfo? should_validate_playback_rate_prop =
+            typeof(MasterGameplayClockContainer).GetProperty("ShouldValidatePlaybackRate", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+
+        private static readonly FieldInfo? final_clock_source_field =
+            typeof(FramedBeatmapClock).GetField("finalClockSource", BindingFlags.Instance | BindingFlags.NonPublic);
+
+        private static readonly FieldInfo? initial_seek_field =
+            typeof(FramedBeatmapClock).GetField("initialSeek", BindingFlags.Instance | BindingFlags.NonPublic);
+
         public readonly OfflineSteppableTrack OfflineTrack;
         private readonly WorkingBeatmap workingBeatmap;
         private OfflineFramedClock? offlineFramedClock;
@@ -52,8 +60,7 @@ namespace osu.Game.Rulesets.Replayer.Rendering
 
             try
             {
-                var prop = typeof(MasterGameplayClockContainer).GetProperty("ShouldValidatePlaybackRate", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                prop?.SetValue(this, false);
+                should_validate_playback_rate_prop?.SetValue(this, false);
             }
             catch
             {
@@ -73,11 +80,8 @@ namespace osu.Game.Rulesets.Replayer.Rendering
                 offlineFramedClock = new OfflineFramedClock(OfflineTrack, initialTime);
                 offlineFramedClock.ProcessFrame();
 
-                var finalClockField = typeof(FramedBeatmapClock).GetField("finalClockSource", BindingFlags.Instance | BindingFlags.NonPublic);
-                finalClockField?.SetValue(GameplayClock, offlineFramedClock);
-
-                var initialSeekField = typeof(FramedBeatmapClock).GetField("initialSeek", BindingFlags.Instance | BindingFlags.NonPublic);
-                initialSeekField?.SetValue(GameplayClock, null);
+                final_clock_source_field?.SetValue(GameplayClock, offlineFramedClock);
+                initial_seek_field?.SetValue(GameplayClock, null);
             }
             catch (Exception ex)
             {
@@ -95,25 +99,6 @@ namespace osu.Game.Rulesets.Replayer.Rendering
         {
             OfflineTrack.StepTime = time;
             offlineFramedClock?.StepTo(time);
-        }
-
-        public void SeekToFrameTime(double time)
-        {
-            OfflineTrack.Seek(time);
-            offlineFramedClock?.SeekTo(time);
-
-            try
-            {
-                var decoupledField = typeof(FramedBeatmapClock).GetField("decoupledTrack", BindingFlags.Instance | BindingFlags.NonPublic);
-
-                if (decoupledField?.GetValue(GameplayClock) is DecouplingFramedClock decoupled)
-                {
-                    decoupled.Seek(time);
-                }
-            }
-            catch
-            {
-            }
         }
 
         public void Hold()

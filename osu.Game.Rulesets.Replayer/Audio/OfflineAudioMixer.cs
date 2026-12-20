@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using osu.Framework.Logging;
 
@@ -13,6 +14,24 @@ namespace osu.Game.Rulesets.Replayer.Audio
     /// </summary>
     public static class OfflineAudioMixer
     {
+        private const int max_io_chunk_shorts = 16 * 1024 * 1024;
+
+        private readonly struct MixEvent : IComparable<MixEvent>
+        {
+            public readonly long StartFrame;
+            public readonly long StopFrame;
+            public readonly HitsoundEvent Event;
+
+            public MixEvent(long startFrame, long stopFrame, HitsoundEvent evt)
+            {
+                StartFrame = startFrame;
+                StopFrame = stopFrame;
+                Event = evt;
+            }
+
+            public int CompareTo(MixEvent other) => StartFrame.CompareTo(other.StartFrame);
+        }
+
         public static bool MixHitsounds(
             string trackWavPath,
             IReadOnlyList<HitsoundEvent> events,
@@ -32,9 +51,9 @@ namespace osu.Game.Rulesets.Replayer.Audio
                 int channels;
                 short[] trackData;
 
-                // 1. Read master track WAV
-                using (var fs = new FileStream(trackWavPath, FileMode.Open, FileAccess.Read, FileShare.Read))
-                using (var reader = new BinaryReader(fs, Encoding.UTF8))
+                // 1. Read master track WAV directly into trackData in bounded chunks (zero extra LOH copies)
+                using (var fs = new FileStream(trackWavPath, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 65536))
+                using (var reader = new BinaryReader(fs, Encoding.UTF8, leaveOpen: true))
                 {
                     if (!readWavHeader(reader, out sampleRate, out channels, out int bitsPerSample, out long dataBytes))
                     {
@@ -48,36 +67,41 @@ namespace osu.Game.Rulesets.Replayer.Audio
                         return false;
                     }
 
-                    int totalSamples = (int)(dataBytes / 2);
-                    trackData = new short[totalSamples];
-                    byte[] rawBytes = reader.ReadBytes((int)dataBytes);
-                    Buffer.BlockCopy(rawBytes, 0, trackData, 0, Math.Min(rawBytes.Length, totalSamples * 2));
-                }
+                    long availableBytes = Math.Max(0L, fs.Length - fs.Position);
+                    long effectiveDataBytes = Math.Min(dataBytes, availableBytes);
+                    long inputSamples = effectiveDataBytes / 2;
 
-                // If mono, convert to stereo
-                if (channels == 1)
-                {
-                    short[] stereoData = new short[trackData.Length * 2];
-
-                    for (int i = 0; i < trackData.Length; i++)
+                    if (channels == 1)
                     {
-                        stereoData[i * 2] = trackData[i];
-                        stereoData[i * 2 + 1] = trackData[i];
-                    }
+                        trackData = new short[inputSamples * 2];
+                        readShortsInChunks(fs, trackData, inputSamples);
 
-                    trackData = stereoData;
-                    channels = 2;
+                        // Backwards in-place mono-to-stereo expansion
+                        for (long i = inputSamples - 1; i >= 0; i--)
+                        {
+                            short s = trackData[i];
+                            long dst = i * 2;
+                            trackData[dst] = s;
+                            trackData[dst + 1] = s;
+                        }
+
+                        channels = 2;
+                    }
+                    else
+                    {
+                        trackData = new short[inputSamples];
+                        readShortsInChunks(fs, trackData, inputSamples);
+                    }
                 }
 
-                int totalFrames = trackData.Length / 2;
+                long totalFrames = trackData.LongLength / 2;
                 double effectiveRate = Math.Max(0.01, playbackRate);
 
-                // 2. Pair looping samples (find stop times for looping channels)
-                var activeLoops = new Dictionary<long, (int startFrame, HitsoundEvent evt)>();
-                var loopingRanges = new List<(int startFrame, int stopFrame, HitsoundEvent evt)>();
-
-                // Sort non-looping events and prepare looping ranges
-                var nonLoopingEvents = new List<HitsoundEvent>();
+                // 2. Pair looping samples and unify one-shot + looping events sorted by startFrame
+                var activeLoops = new Dictionary<long, (long startFrame, HitsoundEvent evt)>();
+                var mixEvents = new List<MixEvent>(events.Count);
+                int oneShotCount = 0;
+                int loopCount = 0;
 
                 for (int i = 0; i < events.Count; i++)
                 {
@@ -86,72 +110,81 @@ namespace osu.Game.Rulesets.Replayer.Audio
                     if (evt.IsLooping)
                     {
                         double audioTimeMs = (evt.TimeMs - startCaptureTime) / effectiveRate;
-                        int frame = (int)Math.Round(audioTimeMs / 1000.0 * sampleRate);
+                        long frame = (long)Math.Round(audioTimeMs / 1000.0 * sampleRate);
 
                         if (!evt.IsStop)
                         {
                             activeLoops[evt.ChannelToken] = (frame, evt);
                         }
-                        else
+                        else if (activeLoops.TryGetValue(evt.ChannelToken, out var start))
                         {
-                            if (activeLoops.TryGetValue(evt.ChannelToken, out var start))
+                            if (start.evt.SampleData != null && start.evt.SampleData.PcmBytes.Length > 0)
                             {
-                                loopingRanges.Add((start.startFrame, frame, start.evt));
-                                activeLoops.Remove(evt.ChannelToken);
+                                mixEvents.Add(new MixEvent(start.startFrame, frame, start.evt));
+                                loopCount++;
                             }
+
+                            activeLoops.Remove(evt.ChannelToken);
                         }
                     }
                     else
                     {
-                        nonLoopingEvents.Add(evt);
+                        if (evt.SampleData == null || evt.SampleData.PcmBytes.Length == 0)
+                            continue;
+
+                        double audioTimeMs = (evt.TimeMs - startCaptureTime) / effectiveRate;
+                        long startFrame = (long)Math.Round(audioTimeMs / 1000.0 * sampleRate);
+                        mixEvents.Add(new MixEvent(startFrame, long.MaxValue, evt));
+                        oneShotCount++;
                     }
                 }
 
                 // Any unstopped loops clamp to song end or max 5 seconds
+                long maxLoopFrames = (long)(5.0 * sampleRate);
+
                 foreach (var kvp in activeLoops)
                 {
-                    int maxFrames = (int)(5.0 * sampleRate);
-                    int stopFrame = Math.Min(totalFrames, kvp.Value.startFrame + maxFrames);
-                    loopingRanges.Add((kvp.Value.startFrame, stopFrame, kvp.Value.evt));
-                }
-
-                // 3. Mix one-shot hitsounds
-                for (int i = 0; i < nonLoopingEvents.Count; i++)
-                {
-                    var evt = nonLoopingEvents[i];
-                    if (evt.SampleData == null || evt.SampleData.PcmBytes.Length == 0)
+                    if (kvp.Value.evt.SampleData == null || kvp.Value.evt.SampleData.PcmBytes.Length == 0)
                         continue;
 
-                    double audioTimeMs = (evt.TimeMs - startCaptureTime) / effectiveRate;
-                    int startFrame = (int)Math.Round(audioTimeMs / 1000.0 * sampleRate);
-
-                    mixSample(trackData, totalFrames, sampleRate, startFrame, int.MaxValue, evt);
+                    long stopFrame = Math.Min(totalFrames, kvp.Value.startFrame + maxLoopFrames);
+                    mixEvents.Add(new MixEvent(kvp.Value.startFrame, stopFrame, kvp.Value.evt));
+                    loopCount++;
                 }
 
-                // 4. Mix looping samples (slider slides, spinners)
-                for (int i = 0; i < loopingRanges.Count; i++)
-                {
-                    var range = loopingRanges[i];
-                    if (range.evt.SampleData == null || range.evt.SampleData.PcmBytes.Length == 0)
-                        continue;
+                mixEvents.Sort();
 
-                    mixSample(trackData, totalFrames, sampleRate, range.startFrame, range.stopFrame, range.evt);
+                // 3. Mix all events in chronological startFrame order
+                for (int i = 0; i < mixEvents.Count; i++)
+                {
+                    var mixEvt = mixEvents[i];
+                    mixSample(trackData, totalFrames, sampleRate, mixEvt.StartFrame, mixEvt.StopFrame, mixEvt.Event);
                 }
 
-                // 5. Write final mixed 16-bit PCM WAV
-                using (var fs = new FileStream(outputWavPath, FileMode.Create, FileAccess.Write, FileShare.Read))
-                using (var writer = new BinaryWriter(fs, Encoding.UTF8))
+                // 4. Write final mixed 16-bit PCM WAV directly from trackData in bounded chunks
+                using (var fs = new FileStream(outputWavPath, FileMode.Create, FileAccess.Write, FileShare.Read, bufferSize: 65536))
+                using (var writer = new BinaryWriter(fs, Encoding.UTF8, leaveOpen: true))
                 {
-                    long dataBytesWritten = trackData.Length * 2;
+                    long dataBytesWritten = trackData.LongLength * 2L;
                     writeWavHeader(writer, sampleRate, channels, dataBytesWritten);
-
-                    byte[] outBuffer = new byte[trackData.Length * 2];
-                    Buffer.BlockCopy(trackData, 0, outBuffer, 0, outBuffer.Length);
-                    writer.Write(outBuffer);
                     writer.Flush();
+
+                    long shortsRemaining = trackData.LongLength;
+                    long shortOffset = 0;
+
+                    while (shortsRemaining > 0)
+                    {
+                        int shortsThisChunk = (int)Math.Min(max_io_chunk_shorts, shortsRemaining);
+                        ReadOnlySpan<byte> srcBytes = MemoryMarshal.AsBytes(trackData.AsSpan((int)shortOffset, shortsThisChunk));
+                        fs.Write(srcBytes);
+                        shortOffset += shortsThisChunk;
+                        shortsRemaining -= shortsThisChunk;
+                    }
+
+                    fs.Flush();
                 }
 
-                Logger.Log($"Replayer AudioMixer: Successfully mixed {nonLoopingEvents.Count} hitsounds and {loopingRanges.Count} loops -> '{outputWavPath}'",
+                Logger.Log($"Replayer AudioMixer: Successfully mixed {oneShotCount} hitsounds and {loopCount} loops -> '{outputWavPath}'",
                     LoggingTarget.Runtime, LogLevel.Debug);
                 return true;
             }
@@ -162,12 +195,35 @@ namespace osu.Game.Rulesets.Replayer.Audio
             }
         }
 
+        private static void readShortsInChunks(FileStream fs, short[] dst, long totalShorts)
+        {
+            long shortsRemaining = totalShorts;
+            long shortOffset = 0;
+
+            while (shortsRemaining > 0)
+            {
+                int shortsThisChunk = (int)Math.Min(max_io_chunk_shorts, shortsRemaining);
+                // Slice short span before MemoryMarshal.AsBytes so byte length never exceeds int.MaxValue
+                Span<byte> dstBytes = MemoryMarshal.AsBytes(dst.AsSpan((int)shortOffset, shortsThisChunk));
+                int bytesRead = fs.ReadAtLeast(dstBytes, dstBytes.Length, throwOnEndOfStream: false);
+                if (bytesRead <= 0)
+                    break;
+
+                int shortsRead = bytesRead / 2;
+                shortOffset += shortsRead;
+                shortsRemaining -= shortsRead;
+
+                if (bytesRead < dstBytes.Length)
+                    break;
+            }
+        }
+
         private static void mixSample(
             short[] trackData,
-            int totalTrackFrames,
+            long totalTrackFrames,
             int masterSampleRate,
-            int startFrame,
-            int endFrame,
+            long startFrame,
+            long endFrame,
             HitsoundEvent evt)
         {
             var data = evt.SampleData!;
@@ -195,73 +251,198 @@ namespace osu.Game.Rulesets.Replayer.Audio
             if (step <= 0)
                 step = 1.0;
 
-            int maxRenderFrames = evt.IsLooping
+            bool isLooping = evt.IsLooping;
+            long maxRenderFrames = isLooping
                 ? Math.Min(endFrame - startFrame, totalTrackFrames - startFrame)
-                : Math.Min((int)Math.Ceiling(sampleTotalFrames / step), totalTrackFrames - startFrame);
+                : Math.Min((long)Math.Ceiling(sampleTotalFrames / step), totalTrackFrames - startFrame);
 
             if (maxRenderFrames <= 0)
                 return;
 
-            double samplePos = 0;
+            long kStart = startFrame < 0 ? -startFrame : 0;
+            long kEnd = maxRenderFrames;
 
-            for (int k = 0; k < maxRenderFrames; k++)
+            if (kStart >= kEnd)
+                return;
+
+            double samplePos = kStart * step;
+
+            if (isLooping)
             {
-                int trackFrame = startFrame + k;
+                if (samplePos >= sampleTotalFrames)
+                    samplePos %= sampleTotalFrames;
+            }
+            else if (samplePos >= sampleTotalFrames)
+            {
+                return;
+            }
 
-                if (trackFrame >= totalTrackFrames)
-                    break;
+            long trackIdx = (startFrame + kStart) * 2;
+            long count = kEnd - kStart;
+            int validBytes = sampleTotalFrames * frameBytes;
 
-                if (trackFrame >= 0)
-                {
-                    int srcFrame = (int)samplePos;
+            if (data.BitsPerSample == 16)
+            {
+                ReadOnlySpan<short> src = MemoryMarshal.Cast<byte, short>(pcm.AsSpan(0, validBytes));
 
-                    if (evt.IsLooping)
-                    {
-                        srcFrame = srcFrame % sampleTotalFrames;
-                    }
-                    else
-                    {
-                        if (srcFrame >= sampleTotalFrames)
-                            break;
-                    }
+                if (sampleChans == 1)
+                    mix16Mono(trackData, trackIdx, count, src, sampleTotalFrames, step, isLooping, samplePos, gainL, gainR);
+                else
+                    mix16Stereo(trackData, trackIdx, count, src, sampleChans, sampleTotalFrames, step, isLooping, samplePos, gainL, gainR);
+            }
+            else if (data.BitsPerSample == 32 && data.IsFloat)
+            {
+                ReadOnlySpan<float> src = MemoryMarshal.Cast<byte, float>(pcm.AsSpan(0, validBytes));
 
-                    int byteOffset = srcFrame * frameBytes;
+                if (sampleChans == 1)
+                    mixFloatMono(trackData, trackIdx, count, src, sampleTotalFrames, step, isLooping, samplePos, gainL, gainR);
+                else
+                    mixFloatStereo(trackData, trackIdx, count, src, sampleChans, sampleTotalFrames, step, isLooping, samplePos, gainL, gainR);
+            }
+            else
+            {
+                ReadOnlySpan<byte> src = pcm.AsSpan(0, validBytes);
 
-                    if (byteOffset + frameBytes <= pcm.Length)
-                    {
-                        short sL;
-                        short sR;
+                if (sampleChans == 1)
+                    mix8Mono(trackData, trackIdx, count, src, sampleTotalFrames, step, isLooping, samplePos, gainL, gainR);
+                else
+                    mix8Stereo(trackData, trackIdx, count, src, sampleChans, sampleTotalFrames, step, isLooping, samplePos, gainL, gainR);
+            }
+        }
 
-                        if (data.BitsPerSample == 16)
-                        {
-                            sL = BitConverter.ToInt16(pcm, byteOffset);
-                            sR = sampleChans >= 2 ? BitConverter.ToInt16(pcm, byteOffset + 2) : sL;
-                        }
-                        else if (data.BitsPerSample == 32 && data.IsFloat)
-                        {
-                            float fL = BitConverter.ToSingle(pcm, byteOffset);
-                            float fR = sampleChans >= 2 ? BitConverter.ToSingle(pcm, byteOffset + 4) : fL;
-                            sL = (short)Math.Clamp(Math.Round(fL * 32767f), short.MinValue, short.MaxValue);
-                            sR = (short)Math.Clamp(Math.Round(fR * 32767f), short.MinValue, short.MaxValue);
-                        }
-                        else
-                        {
-                            sL = (short)((pcm[byteOffset] - 128) << 8);
-                            sR = sampleChans >= 2 ? (short)((pcm[byteOffset + 1] - 128) << 8) : sL;
-                        }
+        private static void mix16Mono(short[] trackData, long trackIdx, long count, ReadOnlySpan<short> src,
+                                      int sampleTotalFrames, double step, bool isLooping, double samplePos, float gainL, float gainR)
+        {
+            for (long i = 0; i < count; i++, trackIdx += 2)
+            {
+                short s = src[(int)samplePos];
+                int addL = (int)Math.Round(s * gainL);
+                int addR = (int)Math.Round(s * gainR);
 
-                        int addL = (int)Math.Round(sL * gainL);
-                        int addR = (int)Math.Round(sR * gainR);
-
-                        int trackIdx = trackFrame * 2;
-
-                        // 1:1 osu! BASS additive clamping (Math.Clamp to short range)
-                        trackData[trackIdx] = (short)Math.Clamp(trackData[trackIdx] + addL, short.MinValue, short.MaxValue);
-                        trackData[trackIdx + 1] = (short)Math.Clamp(trackData[trackIdx + 1] + addR, short.MinValue, short.MaxValue);
-                    }
-                }
+                trackData[trackIdx] = (short)Math.Clamp(trackData[trackIdx] + addL, short.MinValue, short.MaxValue);
+                trackData[trackIdx + 1] = (short)Math.Clamp(trackData[trackIdx + 1] + addR, short.MinValue, short.MaxValue);
 
                 samplePos += step;
+
+                if (samplePos >= sampleTotalFrames)
+                {
+                    if (!isLooping) break;
+                    samplePos = step < sampleTotalFrames ? samplePos - sampleTotalFrames : samplePos % sampleTotalFrames;
+                }
+            }
+        }
+
+        private static void mix16Stereo(short[] trackData, long trackIdx, long count, ReadOnlySpan<short> src,
+                                        int sampleChans, int sampleTotalFrames, double step, bool isLooping, double samplePos, float gainL, float gainR)
+        {
+            for (long i = 0; i < count; i++, trackIdx += 2)
+            {
+                int srcIdx = (int)samplePos * sampleChans;
+                int addL = (int)Math.Round(src[srcIdx] * gainL);
+                int addR = (int)Math.Round(src[srcIdx + 1] * gainR);
+
+                trackData[trackIdx] = (short)Math.Clamp(trackData[trackIdx] + addL, short.MinValue, short.MaxValue);
+                trackData[trackIdx + 1] = (short)Math.Clamp(trackData[trackIdx + 1] + addR, short.MinValue, short.MaxValue);
+
+                samplePos += step;
+
+                if (samplePos >= sampleTotalFrames)
+                {
+                    if (!isLooping) break;
+                    samplePos = step < sampleTotalFrames ? samplePos - sampleTotalFrames : samplePos % sampleTotalFrames;
+                }
+            }
+        }
+
+        private static void mixFloatMono(short[] trackData, long trackIdx, long count, ReadOnlySpan<float> src,
+                                         int sampleTotalFrames, double step, bool isLooping, double samplePos, float gainL, float gainR)
+        {
+            for (long i = 0; i < count; i++, trackIdx += 2)
+            {
+                short s = (short)Math.Clamp(Math.Round(src[(int)samplePos] * 32767f), short.MinValue, short.MaxValue);
+                int addL = (int)Math.Round(s * gainL);
+                int addR = (int)Math.Round(s * gainR);
+
+                trackData[trackIdx] = (short)Math.Clamp(trackData[trackIdx] + addL, short.MinValue, short.MaxValue);
+                trackData[trackIdx + 1] = (short)Math.Clamp(trackData[trackIdx + 1] + addR, short.MinValue, short.MaxValue);
+
+                samplePos += step;
+
+                if (samplePos >= sampleTotalFrames)
+                {
+                    if (!isLooping) break;
+                    samplePos = step < sampleTotalFrames ? samplePos - sampleTotalFrames : samplePos % sampleTotalFrames;
+                }
+            }
+        }
+
+        private static void mixFloatStereo(short[] trackData, long trackIdx, long count, ReadOnlySpan<float> src,
+                                           int sampleChans, int sampleTotalFrames, double step, bool isLooping, double samplePos, float gainL, float gainR)
+        {
+            for (long i = 0; i < count; i++, trackIdx += 2)
+            {
+                int srcIdx = (int)samplePos * sampleChans;
+                short sL = (short)Math.Clamp(Math.Round(src[srcIdx] * 32767f), short.MinValue, short.MaxValue);
+                short sR = (short)Math.Clamp(Math.Round(src[srcIdx + 1] * 32767f), short.MinValue, short.MaxValue);
+                int addL = (int)Math.Round(sL * gainL);
+                int addR = (int)Math.Round(sR * gainR);
+
+                trackData[trackIdx] = (short)Math.Clamp(trackData[trackIdx] + addL, short.MinValue, short.MaxValue);
+                trackData[trackIdx + 1] = (short)Math.Clamp(trackData[trackIdx + 1] + addR, short.MinValue, short.MaxValue);
+
+                samplePos += step;
+
+                if (samplePos >= sampleTotalFrames)
+                {
+                    if (!isLooping) break;
+                    samplePos = step < sampleTotalFrames ? samplePos - sampleTotalFrames : samplePos % sampleTotalFrames;
+                }
+            }
+        }
+
+        private static void mix8Mono(short[] trackData, long trackIdx, long count, ReadOnlySpan<byte> src,
+                                     int sampleTotalFrames, double step, bool isLooping, double samplePos, float gainL, float gainR)
+        {
+            for (long i = 0; i < count; i++, trackIdx += 2)
+            {
+                short s = (short)((src[(int)samplePos] - 128) << 8);
+                int addL = (int)Math.Round(s * gainL);
+                int addR = (int)Math.Round(s * gainR);
+
+                trackData[trackIdx] = (short)Math.Clamp(trackData[trackIdx] + addL, short.MinValue, short.MaxValue);
+                trackData[trackIdx + 1] = (short)Math.Clamp(trackData[trackIdx + 1] + addR, short.MinValue, short.MaxValue);
+
+                samplePos += step;
+
+                if (samplePos >= sampleTotalFrames)
+                {
+                    if (!isLooping) break;
+                    samplePos = step < sampleTotalFrames ? samplePos - sampleTotalFrames : samplePos % sampleTotalFrames;
+                }
+            }
+        }
+
+        private static void mix8Stereo(short[] trackData, long trackIdx, long count, ReadOnlySpan<byte> src,
+                                       int sampleChans, int sampleTotalFrames, double step, bool isLooping, double samplePos, float gainL, float gainR)
+        {
+            for (long i = 0; i < count; i++, trackIdx += 2)
+            {
+                int srcIdx = (int)samplePos * sampleChans;
+                short sL = (short)((src[srcIdx] - 128) << 8);
+                short sR = (short)((src[srcIdx + 1] - 128) << 8);
+                int addL = (int)Math.Round(sL * gainL);
+                int addR = (int)Math.Round(sR * gainR);
+
+                trackData[trackIdx] = (short)Math.Clamp(trackData[trackIdx] + addL, short.MinValue, short.MaxValue);
+                trackData[trackIdx + 1] = (short)Math.Clamp(trackData[trackIdx + 1] + addR, short.MinValue, short.MaxValue);
+
+                samplePos += step;
+
+                if (samplePos >= sampleTotalFrames)
+                {
+                    if (!isLooping) break;
+                    samplePos = step < sampleTotalFrames ? samplePos - sampleTotalFrames : samplePos % sampleTotalFrames;
+                }
             }
         }
 
@@ -289,7 +470,7 @@ namespace osu.Game.Rulesets.Replayer.Audio
                 while (reader.BaseStream.Position < reader.BaseStream.Length)
                 {
                     string chunkId = new string(reader.ReadChars(4));
-                    int chunkSize = reader.ReadInt32();
+                    uint chunkSize = reader.ReadUInt32();
 
                     if (chunkId == "fmt ")
                     {
@@ -300,9 +481,13 @@ namespace osu.Game.Rulesets.Replayer.Audio
                         reader.ReadInt16(); // blockAlign
                         bitsPerSample = reader.ReadInt16();
 
-                        int extra = chunkSize - 16;
+                        long extra = (long)chunkSize - 16 + (chunkSize & 1L);
+
                         if (extra > 0)
-                            reader.BaseStream.Seek(extra, SeekOrigin.Current);
+                        {
+                            long remaining = Math.Max(0L, reader.BaseStream.Length - reader.BaseStream.Position);
+                            reader.BaseStream.Seek(Math.Min(extra, remaining), SeekOrigin.Current);
+                        }
                     }
                     else if (chunkId == "data")
                     {
@@ -311,7 +496,9 @@ namespace osu.Game.Rulesets.Replayer.Audio
                     }
                     else
                     {
-                        reader.BaseStream.Seek(chunkSize, SeekOrigin.Current);
+                        long skipBytes = chunkSize + (chunkSize & 1L);
+                        long remaining = Math.Max(0L, reader.BaseStream.Length - reader.BaseStream.Position);
+                        reader.BaseStream.Seek(Math.Min(skipBytes, remaining), SeekOrigin.Current);
                     }
                 }
             }

@@ -4,6 +4,7 @@ using System.Text;
 using ManagedBass;
 using ManagedBass.Fx;
 using osu.Framework.Logging;
+using osu.Game.Rulesets.Replayer.Rendering;
 
 namespace osu.Game.Rulesets.Replayer.Audio
 {
@@ -18,6 +19,11 @@ namespace osu.Game.Rulesets.Replayer.Audio
             if (string.IsNullOrEmpty(inputAudioPath) || !File.Exists(inputAudioPath))
                 return null;
 
+            int stream = 0;
+            int activeStream = 0;
+            string? outputPath = null;
+            bool success = false;
+
             try
             {
                 if (Bass.CurrentDevice < 0)
@@ -27,7 +33,11 @@ namespace osu.Game.Rulesets.Replayer.Audio
                 }
 
                 const int bass_nodevice = 0x20000;
-                int stream = Bass.CreateStream(inputAudioPath, 0, 0, BassFlags.Decode | BassFlags.Prescan);
+                BassFlags decodeFlags = BassFlags.Decode;
+                if (startCaptureTime > 0)
+                    decodeFlags |= BassFlags.Prescan;
+
+                stream = Bass.CreateStream(inputAudioPath, 0, 0, decodeFlags);
 
                 if (stream == 0)
                 {
@@ -37,21 +47,35 @@ namespace osu.Game.Rulesets.Replayer.Audio
 
                 Bass.ChannelSetDevice(stream, bass_nodevice);
 
-                int tempoStream = BassFx.TempoCreate(stream, BassFlags.Decode | BassFlags.FxFreeSource);
+                long sourceLengthBytes = Bass.ChannelGetLength(stream);
+                double sourceDurationSec = sourceLengthBytes > 0 ? Bass.ChannelBytes2Seconds(stream, sourceLengthBytes) : 0;
 
-                if (tempoStream == 0)
+                bool needsSpeedChange = Math.Abs(playbackRate - 1.0) > 0.001 && playbackRate > 0;
+                bool useTempo = needsSpeedChange && !adjustPitch;
+
+                if (useTempo)
                 {
-                    Logger.Log($"Replayer FastAudio: Failed to create tempo stream: {Bass.LastError}", LoggingTarget.Runtime, LogLevel.Debug);
-                    Bass.StreamFree(stream);
-                    return null;
+                    int tempoStream = BassFx.TempoCreate(stream, BassFlags.Decode | BassFlags.FxFreeSource);
+
+                    if (tempoStream == 0)
+                    {
+                        Logger.Log($"Replayer FastAudio: Failed to create tempo stream: {Bass.LastError}", LoggingTarget.Runtime, LogLevel.Debug);
+                        return null;
+                    }
+
+                    activeStream = tempoStream;
+                    stream = 0; // owned by tempoStream via BassFlags.FxFreeSource
+                    Bass.ChannelSetDevice(activeStream, bass_nodevice);
+                }
+                else
+                {
+                    activeStream = stream;
+                    stream = 0;
                 }
 
-                Bass.ChannelSetDevice(tempoStream, bass_nodevice);
-
-                if (!Bass.ChannelGetInfo(tempoStream, out var info))
+                if (!Bass.ChannelGetInfo(activeStream, out var info))
                 {
                     Logger.Log($"Replayer FastAudio: Failed to get channel info: {Bass.LastError}", LoggingTarget.Runtime, LogLevel.Debug);
-                    Bass.StreamFree(tempoStream);
                     return null;
                 }
 
@@ -59,25 +83,22 @@ namespace osu.Game.Rulesets.Replayer.Audio
                 int channels = info.Channels;
 
                 if (sampleRate <= 0 || channels <= 0)
-                {
-                    Bass.StreamFree(tempoStream);
                     return null;
-                }
 
                 // Configure playback rate and pitch based on mod options
-                if (Math.Abs(playbackRate - 1.0) > 0.001 && playbackRate > 0)
+                if (needsSpeedChange)
                 {
                     if (adjustPitch)
                     {
                         // Mod specified that pitch should change with speed (or Nightcore / Daycore)
                         float targetFreq = (float)(sampleRate * playbackRate);
-                        Bass.ChannelSetAttribute(tempoStream, ChannelAttribute.Frequency, targetFreq);
+                        Bass.ChannelSetAttribute(activeStream, ChannelAttribute.Frequency, targetFreq);
                     }
                     else
                     {
                         // Mod specified that pitch should NOT change with speed (default HalfTime / DoubleTime)
                         float tempoPercent = (float)((playbackRate - 1.0) * 100.0);
-                        Bass.ChannelSetAttribute(tempoStream, ChannelAttribute.Tempo, tempoPercent);
+                        Bass.ChannelSetAttribute(activeStream, ChannelAttribute.Tempo, tempoPercent);
                     }
                 }
 
@@ -85,13 +106,13 @@ namespace osu.Game.Rulesets.Replayer.Audio
                 if (startCaptureTime > 0)
                 {
                     double seekSec = startCaptureTime / 1000.0;
-                    long seekBytes = Bass.ChannelSeconds2Bytes(tempoStream, seekSec);
-                    Bass.ChannelSetPosition(tempoStream, seekBytes);
+                    long seekBytes = Bass.ChannelSeconds2Bytes(activeStream, seekSec);
+                    Bass.ChannelSetPosition(activeStream, seekBytes);
                 }
 
-                string outputPath = Path.Combine(Path.GetTempPath(), $"osu_replayer_fast_audio_{Guid.NewGuid():N}.wav");
+                outputPath = Path.Combine(ReplayRenderSession.GetTempDirectory(), $"osu_replayer_fast_audio_{Guid.NewGuid():N}.wav");
 
-                using (var fs = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.Read))
+                using (var fs = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.Read, bufferSize: 65536))
                 using (var writer = new BinaryWriter(fs, Encoding.UTF8))
                 {
                     // Write placeholder WAV header
@@ -100,8 +121,6 @@ namespace osu.Game.Rulesets.Replayer.Audio
                     long dataBytesWritten = 0;
                     int bytesPerSample = channels * 2; // 16-bit PCM
 
-                    long sourceLengthBytes = Bass.ChannelGetLength(stream);
-                    double sourceDurationSec = sourceLengthBytes > 0 ? Bass.ChannelBytes2Seconds(stream, sourceLengthBytes) : 0;
                     double startOffsetSec = startCaptureTime > 0 ? startCaptureTime / 1000.0 : 0;
                     double effectiveProgressRate = Math.Max(0.01, playbackRate);
                     double leadInDurationSec = startCaptureTime < 0 ? -startCaptureTime / (1000.0 * effectiveProgressRate) : 0;
@@ -145,12 +164,12 @@ namespace osu.Game.Rulesets.Replayer.Audio
                         }
                     }
 
-                    // Decode all processed PCM samples from BASS_FX
+                    // Decode all processed PCM samples
                     byte[] readBuffer = new byte[65536];
 
                     while (true)
                     {
-                        int read = Bass.ChannelGetData(tempoStream, readBuffer, readBuffer.Length);
+                        int read = Bass.ChannelGetData(activeStream, readBuffer, readBuffer.Length);
 
                         if (read <= 0)
                             break;
@@ -170,8 +189,8 @@ namespace osu.Game.Rulesets.Replayer.Audio
                     fs.Flush();
                 }
 
-                Bass.StreamFree(tempoStream);
-                Logger.Log($"Replayer FastAudio: Successfully processed track with BASS_FX (rate={playbackRate:N2}, adjustPitch={adjustPitch}, leadIn={startCaptureTime:N0}ms) -> '{outputPath}'",
+                success = true;
+                Logger.Log($"Replayer FastAudio: Successfully processed track (rate={playbackRate:N2}, adjustPitch={adjustPitch}, tempo={useTempo}, leadIn={startCaptureTime:N0}ms) -> '{outputPath}'",
                     LoggingTarget.Runtime, LogLevel.Debug);
                 return outputPath;
             }
@@ -179,6 +198,24 @@ namespace osu.Game.Rulesets.Replayer.Audio
             {
                 Logger.Log($"Replayer FastAudio: Exception while processing audio: {ex.Message}", LoggingTarget.Runtime, LogLevel.Error);
                 return null;
+            }
+            finally
+            {
+                if (activeStream != 0)
+                    Bass.StreamFree(activeStream);
+
+                if (stream != 0)
+                    Bass.StreamFree(stream);
+
+                if (!success && !string.IsNullOrEmpty(outputPath))
+                {
+                    try
+                    {
+                        if (File.Exists(outputPath))
+                            File.Delete(outputPath);
+                    }
+                    catch { }
+                }
             }
         }
 
