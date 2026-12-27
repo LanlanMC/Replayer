@@ -1,17 +1,52 @@
 #!/bin/sh
 
-staged_files=$(git diff --cached --name-only --diff-filter=ACM | grep '\.cs$')
+REPO_ROOT=$(git rev-parse --show-toplevel)
+cd "$REPO_ROOT" || exit 1
+
+staged_files=$(git diff --cached --name-only --diff-filter=ACM -- '*.cs')
 
 if [ -z "$staged_files" ]; then
     exit 0
 fi
 
+clean_files=""
+skipped_files=""
+include_arg=""
+
+tmp_staged=$(mktemp)
+trap 'rm -f "$tmp_staged"' EXIT
+printf '%s\n' "$staged_files" > "$tmp_staged"
+
+while IFS= read -r file; do
+    [ -z "$file" ] && continue
+
+    # Skip partially staged files so formatting/re-staging never sweeps unstaged hunks into the commit.
+    if git diff --quiet -- "$file"; then
+        if [ -z "$include_arg" ]; then
+            include_arg="$file"
+        else
+            include_arg="$include_arg;$file"
+        fi
+        clean_files="${clean_files}${file}
+"
+    else
+        skipped_files="${skipped_files}${file}
+"
+    fi
+done < "$tmp_staged"
+
+if [ -n "$skipped_files" ]; then
+    echo "==> Skipping Code Cleanup for partially staged C# file(s) to preserve unstaged changes:" >&2
+    printf '%s' "$skipped_files" | while IFS= read -r file; do
+        [ -n "$file" ] && echo "    - $file" >&2
+    done
+fi
+
+if [ -z "$include_arg" ]; then
+    exit 0
+fi
+
 echo "Running Code Cleanup (peppy)"
-
-REPO_ROOT=$(git rev-parse --show-toplevel)
-cd "$REPO_ROOT" || exit 1
-
-include_arg=$(echo "$staged_files" | tr '\n' ';' | sed 's/;$//')
 
 dotnet jb cleanupcode "Replayer.slnx" '--profile=Code Cleanup (peppy)' --include="$include_arg" --no-build
 
@@ -21,9 +56,9 @@ if [ $STATUS -ne 0 ]; then
     exit $STATUS
 fi
 
-echo "$staged_files" | while IFS= read -r file; do
-    if [ -f "$file" ]; then
-        git add "$file"
+printf '%s' "$clean_files" | while IFS= read -r file; do
+    if [ -n "$file" ] && [ -f "$file" ]; then
+        git add -- "$file"
     fi
 done
 
